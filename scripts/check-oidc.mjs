@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { CALLBACK_PATH, makeProvider, makeRenduAccess } from '../lib/oidc.js'
+import { modelCatalog } from '../lib/rendu.js'
 
 const local = 'http://127.0.0.1:19003'
 const publicOrigin = 'https://dsh.stephenyang.site'
@@ -50,7 +51,7 @@ async function start(access, origin = local) {
 
 test('Host denies unauthenticated, untrusted, and cross-origin operations', async () => {
   const access = makeRenduAccess(local, connection, { checkAdmin })
-  for (const action of ['state', 'outputs', 'output', 'sessions', 'workspaces', 'command']) {
+  for (const action of ['state', 'outputs', 'output', 'sessions', 'workspaces', 'models', 'command']) {
     const request = req(action, { method: action === 'command' ? 'POST' : 'GET' })
     const response = await invoke(access, action, request)
     assert.equal(response.status, 401)
@@ -161,4 +162,25 @@ test('authorized API concurrency capped and expired grants fail closed', async (
   time += 3000
   assert.equal((await invoke(access, 'state', request)).status, 401)
   access.dispose()
+})
+
+test('concurrent model catalog reads share one provider lookup and reuse the cached result', async () => {
+  let release
+  const latch = new Promise(resolve => { release = resolve })
+  let listCalls = 0
+  let resolveCalls = 0
+  const ctx = { llm: {
+    listProviders: () => [{ id: 'test', name: 'Test' }],
+    async listModels() { listCalls += 1; await latch; return [{ id: 'model', name: 'Model' }] },
+    async resolveModelInfo() { resolveCalls += 1; return { reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } } },
+  } }
+  const reads = Array.from({ length: 128 }, () => modelCatalog(ctx))
+  release()
+  const results = await Promise.all(reads)
+  assert.equal(listCalls, 1)
+  assert.equal(resolveCalls, 1)
+  assert.equal(results[0].models[0].defaultEffort, 'low')
+  assert(results.every(result => result === results[0]))
+  assert.equal(await modelCatalog(ctx), results[0])
+  assert.equal(listCalls, 1)
 })
