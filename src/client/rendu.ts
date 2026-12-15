@@ -68,6 +68,8 @@ loader.load({
       cloudUnavailable: '无法访问云端任督，本地数据未受影响。',
       cloudUnsupported: '此 DSH 地址未配置云端登录。请用已登记的 DSH 地址打开任督。',
       signInHint: '需要有 rendu 角色的账号才能访问任督二脉。',
+      openAuthBrowser: '在系统浏览器打开授权',
+      authBrowserHint: '在浏览器完成授权后回到这里，任督会自动检查登录状态。',
       signInDenied: '当前账号没有 rendu 角色。请换一个账号，或联系管理员。',
       signInFailed: '未能完成任督登录，请重试。',
       dshSignInRequired: '请先登录当前 DeepSeek Harness，再打开任督二脉。',
@@ -242,6 +244,8 @@ loader.load({
       cloudUnavailable: 'Cannot reach Rendu cloud. Local data was not changed.',
       cloudUnsupported: 'Cloud sign-in is not configured for this address. Open Rendu at a registered DSH address.',
       signInHint: 'Rendu requires an account with the rendu role.',
+      openAuthBrowser: 'Open authorization in your browser',
+      authBrowserHint: 'Complete authorization in your browser, then return here. Rendu will check your sign-in automatically.',
       signInDenied: 'This account does not have the rendu role. Use another account or ask your administrator.',
       signInFailed: 'Rendu sign-in did not complete. Try again.',
       dshSignInRequired: 'Sign in to this DeepSeek Harness before opening Rendu.',
@@ -408,6 +412,7 @@ loader.load({
 .rd-grow{flex:1}
 .rd-row{display:flex;align-items:center;gap:8px;min-width:0}
 .rd-button{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);min-height:32px;padding:0 10px;border-radius:8px;font:inherit;font-size:13px;cursor:pointer}
+.rd-page a.rd-button{display:inline-flex;align-items:center;text-decoration:none}
 .rd-button:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary)}
 .rd-button:disabled{opacity:.45;cursor:not-allowed}
 .rd-button.primary{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);font-weight:600}
@@ -632,7 +637,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
     class RenduApiError extends Error {
       constructor(readonly status: number, message: string) { super(message) }
     }
-    async function request(mode: Mode, path: string, method: string, body?: unknown, connection?: string) {
+    async function request(mode: Mode, path: string, method: string, body?: unknown, connection?: string, signal?: AbortSignal) {
       const response = await fetch(path ? `${API}/${path}` : API, {
         method,
         headers: {
@@ -642,13 +647,14 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         },
         body: body ? JSON.stringify(body) : undefined,
         cache: 'no-store',
+        ...(signal && { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) }),
       })
       const raw = await response.text()
       let value: { error?: string } | null = null
       try { value = raw ? JSON.parse(raw) as { error?: string } : null } catch { /* Upstream may return an HTML error page. */ }
       if (!response.ok) throw new RenduApiError(response.status, value?.error || `HTTP ${response.status}`)
       return value as Snapshot & {
-        authenticated?: boolean, saasAvailable?: boolean, connection?: string, url?: string, sessions?: SessionRow[], workspaces?: GroupRow[],
+        authenticated?: boolean, saasAvailable?: boolean, connection?: string, url?: string, launchUrl?: string, authResult?: string, authPendingMs?: number, sessions?: SessionRow[], workspaces?: GroupRow[],
         models?: ModelChoice[], providers?: Array<{ id: string, name: string }>, snapshot?: Snapshot,
         result?: { rootId?: string, nodeId?: string, warning?: string, model?: string, reasoningEffort?: string },
       }
@@ -727,45 +733,110 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
     function sessionEnded(error: unknown) {
       return error instanceof RenduApiError && (error.status === 401 || ['rendu-login', 'rendu-dsh-auth', 'rendu-connection', 'unauthorized'].includes(error.message))
     }
+    const nativeDesktop = window.location.protocol === 'dsh-app:' && window.location.host === 'app'
+    function resultError(result?: string) {
+      return result === 'role' ? 'signInDenied' : result === 'busy' ? 'authBusy' : result === 'failed' ? 'signInFailed' : ''
+    }
+    function loginUrl(raw: unknown, desktop: boolean): string | null {
+      if (typeof raw !== 'string') return null
+      try {
+        const url = new URL(raw)
+        if (url.username || url.password || url.hash) return null
+        if (desktop) return /^http:\/\/127\.0\.0\.1:[1-9]\d*\/api\/rendu\/oidc\/desktop\/start\?ticket=[A-Za-z0-9_-]{43}$/.test(raw) && url.href === raw ? raw : null
+        return url.origin === 'https://auth.stephenyang.site' && url.pathname === '/auth/v1/oidc/authorize' ? url.href : null
+      } catch { return null }
+    }
     function CloudAccess(props: AppProps) {
       const [connection, setConnection] = React.useState<string | null>(null)
       const [access, setAccess] = React.useState<'checking' | 'ready' | 'unsupported' | 'error'>('checking')
       const [error, setError] = React.useState(() => {
         const result = loginResult
         loginResult = ''
-        return result === 'role' ? 'signInDenied' : result === 'busy' ? 'authBusy' : result === 'failed' ? 'signInFailed' : ''
+        return resultError(result)
       })
       const [busy, setBusy] = React.useState(false)
       const [statusRetry, setStatusRetry] = React.useState(0)
+      const [launchUrl, setLaunchUrl] = React.useState('')
+      const [authDeadline, setAuthDeadline] = React.useState(0)
       const alive = React.useRef(false)
+      const loginRequest = React.useRef<AbortController | null>(null)
       React.useEffect(() => {
-        let current = true
+        const controller = new AbortController()
         alive.current = true
-        void request('saas', 'oidc/status', 'GET').then((value) => {
-          if (!current) return
+        void request('saas', 'oidc/status', 'GET', undefined, undefined, controller.signal).then((value) => {
+          if (controller.signal.aborted) return
           if (value.saasAvailable === false) { setAccess('unsupported'); return }
           setConnection(value.authenticated === true ? value.connection || null : null)
+          if (nativeDesktop && !value.authenticated) {
+            if (value.authPendingMs && value.authPendingMs > 0) setAuthDeadline(Date.now() + Math.min(value.authPendingMs, 300000))
+            else if (value.authResult) setError(resultError(value.authResult))
+          }
           setAccess('ready')
         }).catch((err: unknown) => {
-          if (!current) return
+          if (controller.signal.aborted) return
           setAccess('error')
           setError(sessionEnded(err) ? 'dshSignInRequired' : 'cloudUnavailable')
         })
-        return () => { current = false; alive.current = false }
+        return () => { controller.abort(); alive.current = false; loginRequest.current?.abort(); loginRequest.current = null }
       }, [statusRetry])
+      React.useEffect(() => {
+        if (!authDeadline || connection) return
+        const deadline = setTimeout(() => { setLaunchUrl(''); setAuthDeadline(0); setError('signInFailed') }, Math.max(0, authDeadline - Date.now()))
+        return () => clearTimeout(deadline)
+      }, [authDeadline, connection])
+      React.useEffect(() => {
+        if (!authDeadline || connection) return
+        const controller = new AbortController()
+        let pending = false
+        const check = async () => {
+          if (pending || controller.signal.aborted) return
+          pending = true
+          try {
+            const value = await request('saas', 'oidc/status', 'GET', undefined, undefined, controller.signal)
+            if (controller.signal.aborted) return
+            if (value.authenticated && value.connection) {
+              setConnection(value.connection); setLaunchUrl(''); setAuthDeadline(0)
+            } else if (value.saasAvailable === false) {
+              setLaunchUrl(''); setAuthDeadline(0); setAccess('unsupported')
+            } else if (resultError(value.authResult) || !value.authPendingMs) {
+              setLaunchUrl(''); setAuthDeadline(0); setError(resultError(value.authResult) || 'signInFailed')
+            }
+          } catch (err) {
+            if (!controller.signal.aborted && sessionEnded(err)) {
+              setLaunchUrl(''); setAuthDeadline(0); setAccess('error'); setError('dshSignInRequired')
+            }
+          } finally { pending = false }
+        }
+        const timer = setInterval(() => { if (document.visibilityState !== 'hidden') void check() }, 2500)
+        window.addEventListener('focus', check)
+        void check()
+        return () => { controller.abort(); clearInterval(timer); window.removeEventListener('focus', check) }
+      }, [authDeadline, connection])
       const expire = React.useCallback(() => setConnection(null), [])
       const api = React.useCallback((path: string, method: string, body?: unknown) => request('saas', path, method, body, connection || undefined), [connection])
       async function login() {
+        if (loginRequest.current) return
+        const controller = new AbortController()
+        loginRequest.current = controller
         setBusy(true)
         setError('')
+        setAuthDeadline(0)
+        setLaunchUrl('')
         try {
-          const value = await request('saas', 'oidc/start', 'POST', {})
-          if (!value.url) throw new Error('missing authorization URL')
-          if (alive.current) window.location.assign(value.url)
+          const value = await request('saas', 'oidc/start', 'POST', {}, undefined, controller.signal)
+          const url = loginUrl(nativeDesktop ? value.launchUrl : value.url, nativeDesktop)
+          if (!url) throw new Error('invalid authorization URL')
+          if (!alive.current || controller.signal.aborted) return
+          if (nativeDesktop) {
+            setLaunchUrl(url)
+            setAuthDeadline(Date.now() + Math.min(value.authPendingMs || 300000, 300000))
+          }
+          else window.location.assign(url)
         } catch (err) {
-          if (!alive.current) return
+          if (!alive.current || controller.signal.aborted) return
           setError(err instanceof Error && err.message === 'rendu-busy' ? 'authBusy' : 'signInFailed')
-          setBusy(false)
+        } finally {
+          if (loginRequest.current === controller) { loginRequest.current = null; setBusy(false) }
         }
       }
       async function logout() {
@@ -785,7 +856,10 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           access === 'ready' ? h('p', { className: 'rd-muted' }, tr('signInHint')) : null,
           access === 'unsupported' ? h('p', { role: 'alert' }, tr('cloudUnsupported')) : null,
           error ? h('p', { role: 'alert' }, tr(error)) : null,
-          access === 'ready' ? h('button', { className: 'rd-button primary', type: 'button', disabled: busy, onClick: () => { void login() } }, tr('signIn')) : null,
+          launchUrl ? h('a', { className: 'rd-button primary', href: launchUrl, target: '_blank', rel: 'noopener noreferrer' }, tr('openAuthBrowser')) : null,
+          authDeadline ? h('p', { className: 'rd-muted', role: 'status' }, tr('authBrowserHint')) : null,
+          access === 'ready' ? h('button', { className: authDeadline ? 'rd-button' : 'rd-button primary', type: 'button', disabled: busy,
+            'aria-busy': busy, onClick: () => { void login() } }, tr(busy ? 'loadingAuth' : authDeadline ? 'retry' : 'signIn')) : null,
           access === 'error' ? h('button', { className: 'rd-button', type: 'button', onClick: () => {
             setError(''); setAccess('checking'); setStatusRetry(n => n + 1)
           } }, tr('retry')) : null))

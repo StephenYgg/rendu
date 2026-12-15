@@ -6,6 +6,8 @@ import { verifyCloudIdentity } from './cloud.js'
 
 export const ROUTE_PREFIX = '/api/rendu'
 export const CALLBACK_PATH = `${ROUTE_PREFIX}/oidc/callback`
+export const DESKTOP_START = `${ROUTE_PREFIX}/oidc/desktop/start`
+export const DESKTOP_DONE = `${ROUTE_PREFIX}/oidc/desktop/done`
 const PUBLIC_ORIGIN = 'https://dsh.stephenyang.site'
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:19003'
 const ISSUER = 'https://auth.stephenyang.site/auth/v1/'
@@ -97,13 +99,18 @@ interface Attempt extends Binding {
   verifier: string
   expiresAt: number
   claimed: boolean
+  ticket?: string
+  result?: string
+  verifyBrowser?: (signal: AbortSignal) => boolean
+  desktopSignal?: AbortSignal
 }
-interface Binding { origin: string, dsh: string | undefined }
+interface Binding { origin: string, dsh: string | undefined, desktop?: string }
 interface Grant extends Binding { expiresAt: number, accessToken: string, connection: string }
 type RouteAccess = { mode: 'local' } | { mode: 'saas', accessToken: string }
-interface Connection {
-  readonly browserPeer: object
-  admit(request: IncomingMessage): { peer: object } | { rejection: number }
+export interface RenduPeer {
+  id: string
+  principal: { kind: string }
+  signal: AbortSignal
 }
 
 function readCookie(req: IncomingMessage, name: string, pattern = TOKEN) {
@@ -120,6 +127,8 @@ function cookie(origin: string, kind: 'session' | 'attempt') {
 function setCookie(origin: string, kind: 'session' | 'attempt', value: string, age: number) {
   return `${cookie(origin, kind)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${origin === PUBLIC_ORIGIN ? '; Secure' : ''}`
 }
+const nativeCookie = (state: string) => `dsh_rendu_desktop_${digest(state)}`
+const setNativeCookie = (state: string, value: string, age: number) => `${nativeCookie(state)}=${value}; Path=${CALLBACK_PATH}; HttpOnly; SameSite=Lax; Max-Age=${age}`
 
 function requestOrigin(req: IncomingMessage, listener: string) {
   if (req.headersDistinct?.host?.length !== 1 || req.headersDistinct.origin && req.headersDistinct.origin.length !== 1) return undefined
@@ -164,11 +173,14 @@ async function remoteAdmin(listener: string, session: string, signal: AbortSigna
   } catch { return false }
 }
 
-export function makeRenduAccess(listener: string, connection: Connection, {
+export function makeRenduAccess(listener: string, {
   exchange = makeProvider(), checkAdmin = remoteAdmin, verifyIdentity = verifyCloudIdentity, now = Date.now,
+  desktop = false, browserIdentity = (_peer: RenduPeer): string | undefined => undefined,
+  revalidateBrowser = (_headers: IncomingMessage['headers'], _identity: string, _signal: AbortSignal): boolean => false,
 } = {}) {
   const attempts = new Map<string, Attempt>()
   const grants = new Map<string, Grant>()
+  const nativeListener = desktop && /^http:\/\/127\.0\.0\.1:[1-9]\d*$/.test(listener)
   const shutdown = new AbortController()
   let callbacks = 0
   const apiRequests = { local: 0, saas: 0 }
@@ -178,17 +190,28 @@ export function makeRenduAccess(listener: string, connection: Connection, {
     for (const [key, value] of attempts) if (value.expiresAt <= time) attempts.delete(key)
     for (const [key, value] of grants) if (value.expiresAt <= time) grants.delete(key)
   }
-  const same = (value: Binding | undefined, binding: Binding) => value?.origin === binding.origin && value?.dsh === binding.dsh
+  const expiryTimer = setInterval(prune, 30_000)
+  expiryTimer.unref()
+  const same = (value: Binding | undefined, binding: Binding) => value?.origin === binding.origin && value.dsh === binding.dsh && value.desktop === binding.desktop
+  const authorizationUrl = ({ origin, state, nonce, verifier }: Attempt) => {
+    const url = new URL(as.authorization_endpoint!)
+    url.search = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: `${origin}${CALLBACK_PATH}`, response_type: 'code',
+      scope: 'openid', state, nonce, code_challenge_method: 'S256', code_challenge: digest(verifier), prompt: 'login' }).toString()
+    return url.href
+  }
 
-  async function handle(req: IncomingMessage, res: ServerResponse, action: string, next: (access: RouteAccess) => Promise<void>) {
+  async function handle(req: IncomingMessage, res: ServerResponse, action: string, peer: RenduPeer | undefined, next: (access: RouteAccess) => Promise<void>) {
     const origin = requestOrigin(req, listener)
     if (!origin) return sendJson(res, 403, { error: 'rendu-origin' })
-    const saasAvailable = origin === PUBLIC_ORIGIN || origin === LOOPBACK_ORIGIN
-    const dsh = readCookie(req, 'dsh_session', DSH_COOKIE)
-    const binding = { origin, dsh: dsh && digest(dsh) }
+    const native = nativeListener && origin === listener && peer?.principal.kind === 'owner' && !peer.signal.aborted &&
+      /^dsh-desktop-session=[A-Za-z0-9_-]{43}$/.test(req.headers.cookie ?? '') && req.headers.origin === undefined
+    const saasAvailable = origin === PUBLIC_ORIGIN || origin === LOOPBACK_ORIGIN || native
+    const dsh = origin === PUBLIC_ORIGIN ? readCookie(req, 'dsh_session', DSH_COOKIE) : undefined
+    const browser = peer && browserIdentity(peer)
+    const binding: Binding = { origin, dsh: dsh ? digest(dsh) : browser, ...(native && { desktop: peer.id }) }
     if (origin === PUBLIC_ORIGIN && !dsh) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
     const attemptKey = readCookie(req, cookie(origin, 'attempt'))
-    const sessionKey = readCookie(req, cookie(origin, 'session'))
+    const sessionKey = native ? `desktop:${peer.id}` : readCookie(req, cookie(origin, 'session'))
     const session = () => {
       const grant = current(sessionKey)
       return same(grant, binding) ? grant : undefined
@@ -196,60 +219,111 @@ export function makeRenduAccess(listener: string, connection: Connection, {
     const cancel = () => {
       if (attemptKey && same(attempts.get(attemptKey), binding)) attempts.delete(attemptKey)
     }
+    if (action === 'oidc/desktop/start' || action === 'oidc/desktop/done') {
+      if (!nativeListener || origin !== listener || req.method !== 'GET') return sendJson(res, 404, { error: 'not found' })
+      if (action === 'oidc/desktop/done') {
+        return send(res, 200, { 'Content-Type': 'text/plain; charset=utf-8' },
+          '请关闭此页，返回 DeepSeek Harness 查看任督登录状态。\nClose this page and return to DeepSeek Harness to check Rendu sign-in.')
+      }
+      const raw = req.url ?? ''
+      const ticket = raw.startsWith(`${DESKTOP_START}?ticket=`) ? raw.slice(DESKTOP_START.length + 8) : ''
+      const entry = TOKEN.test(ticket) && [...attempts].find(([, value]) => value.ticket === ticket && value.desktop && !value.desktopSignal?.aborted && !value.claimed && value.expiresAt > now())
+      if (!entry) return send(res, 400, { 'Content-Type': 'text/plain; charset=utf-8' }, '授权链接已失效或已打开，请返回任督二脉重试。')
+      const [key, attempt] = entry
+      delete attempt.ticket
+      return send(res, 303, { Location: authorizationUrl(attempt), 'Set-Cookie': setNativeCookie(attempt.state, key, Math.ceil((attempt.expiresAt - now()) / 1000)) })
+    }
     if (action === 'oidc/callback') {
       const raw = req.url ?? ''
-      if (!saasAvailable || req.method !== 'GET' || !raw.startsWith(`${CALLBACK_PATH}?`) || raw.length > 8192) {
+      if (!(saasAvailable || (nativeListener && origin === listener)) || req.method !== 'GET' || !raw.startsWith(`${CALLBACK_PATH}?`) || raw.length > 8192) {
         return sendJson(res, 400, { error: 'rendu-callback' })
       }
-      const attempt = attemptKey && attempts.get(attemptKey)
       const params = new URLSearchParams(raw.slice(CALLBACK_PATH.length + 1))
-      const back = (result: string) => send(res, 303, { Location: `/#rendu-oidc=${result}` })
-      if (!attempt || !same(attempt, binding) || attempt.claimed || attempt.expiresAt <= now() ||
-          params.getAll('state').length !== 1 || params.get('state') !== attempt.state) return back('failed')
-      if (callbacks >= 8) return back('busy')
+      const state = params.getAll('state')
+      const desktopAttempt = origin === listener && nativeListener && state.length === 1 && TOKEN.test(state[0]!)
+        ? readCookie(req, nativeCookie(state[0]!)) : undefined
+      const key = desktopAttempt ?? attemptKey
+      const attempt = key ? attempts.get(key) : undefined
+      const back = (result: string, cookies?: string[]) => {
+        if (attempt?.desktop || (!attempt && nativeListener && origin === listener)) {
+          return send(res, 303, { Location: DESKTOP_DONE, ...(cookies && { 'Set-Cookie': cookies }) })
+        }
+        if (req.headers['sec-fetch-site'] === 'cross-site') {
+          return send(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...(cookies && { 'Set-Cookie': cookies }) },
+            `<!doctype html><meta charset="utf-8"><a href="/#rendu-oidc=${result}">返回任督二脉 / Return to Rendu</a>`)
+        }
+        return send(res, 303, { Location: `/#rendu-oidc=${result}`, ...(cookies && { 'Set-Cookie': cookies }) })
+      }
+      if (!attempt || attempt.origin !== origin || Boolean(desktopAttempt) !== Boolean(attempt.desktop) ||
+          (origin === PUBLIC_ORIGIN && !same(attempt, binding)) || attempt.desktopSignal?.aborted || attempt.ticket || attempt.claimed || attempt.expiresAt <= now() ||
+          state.length !== 1 || state[0] !== attempt.state) return back('failed')
+      if (callbacks >= 8) {
+        if (attempt.desktop) { attempt.claimed = true; attempt.result = 'busy' }
+        return back('busy')
+      }
       attempt.claimed = true // Claim synchronously, before any I/O; never retry a code exchange.
       callbacks += 1
+      const complete = (result: string, cookies: string[] = []) => {
+        if (attempt.desktop) {
+          attempt.result = result
+          cookies.push(setNativeCookie(attempt.state, '', 0))
+        }
+        return back(result, cookies.length ? cookies : undefined)
+      }
       try {
-        const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(8000)])
-        if (dsh && !await checkAdmin(listener, dsh, signal)) return back('failed')
+        const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(8000), ...(attempt.desktopSignal ? [attempt.desktopSignal] : [])])
+        const codes = params.getAll('code'), errors = params.getAll('error'), issuers = params.getAll('iss')
+        if (issuers.length !== 1 || issuers[0] !== ISSUER || codes.length !== 1 || !codes[0] || errors.length) return complete('failed')
+        if (dsh && !await checkAdmin(listener, dsh, signal)) return complete('failed')
+        if (attempt.verifyBrowser && !attempt.verifyBrowser(signal)) return complete('failed')
         const result = await exchange(attempt, params, signal)
-        if (result.kind === 'role') return back('role')
-        if (await verifyIdentity(result.accessToken, signal) !== result.subject) return back('failed')
+        if (result.kind === 'role') return complete('role')
+        if (await verifyIdentity(result.accessToken, signal) !== result.subject) return complete('failed')
         const expiresAt = Math.min(result.expiresAt, now() + SESSION_MS)
-        if (dsh && !await checkAdmin(listener, dsh, signal)) return back('failed')
-        if (signal.aborted || res.destroyed || attempts.get(attemptKey!) !== attempt || attempt.expiresAt <= now()) return back('failed')
+        if (dsh && !await checkAdmin(listener, dsh, signal)) return complete('failed')
+        if (attempt.verifyBrowser && !attempt.verifyBrowser(signal)) return complete('failed')
+        if (signal.aborted || res.destroyed || (key && attempts.get(key)) !== attempt || attempt.expiresAt <= now()) return complete('failed')
         const age = Math.floor((expiresAt - now()) / 1000)
-        if (age < 1) return back('failed')
+        if (age < 1) return complete('failed')
         prune()
-        const previous = sessionKey && session() ? sessionKey : undefined
-        if (!previous && grants.size >= 128) return back('busy')
+        const desktopKey = attempt.desktop ? `desktop:${attempt.desktop}` : undefined
+        const previous = desktopKey ?? (sessionKey && same(current(sessionKey), attempt) ? sessionKey : undefined)
+        if (!(previous && grants.has(previous)) && grants.size >= 128) return complete('busy')
         if (previous) grants.delete(previous)
-        const key = random()
-        grants.set(key, { ...binding, expiresAt, accessToken: result.accessToken, connection: random() })
-        send(res, 303, { Location: '/#rendu-oidc=ok', 'Set-Cookie': [setCookie(origin, 'session', key, age), setCookie(origin, 'attempt', '', 0)] })
-      } catch { back('failed') } finally {
-        attempts.delete(attemptKey!)
+        const grantKey = desktopKey ?? random()
+        grants.set(grantKey, { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop, expiresAt, accessToken: result.accessToken, connection: random() })
+        complete('ok', desktopKey ? [] : [setCookie(origin, 'session', grantKey, age), setCookie(origin, 'attempt', '', 0)])
+      } catch { complete('failed') } finally {
+        if (key && !attempt.desktop) attempts.delete(key)
         callbacks -= 1
       }
       return
     }
-    const admission = connection.admit(req)
-    if ('rejection' in admission || admission.peer !== connection.browserPeer) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
+    if (peer?.principal.kind !== 'owner' || peer.signal.aborted || (!native && !browser && origin !== PUBLIC_ORIGIN)) {
+      return sendJson(res, 403, { error: 'rendu-dsh-auth' })
+    }
     // Prevent cross-origin forms/frames and avoid using the normalized Origin as public proof.
     const original = origin === PUBLIC_ORIGIN ? req.headers['x-dsh-rendu-origin'] : req.headers.origin
-    if (req.headers['x-dsh-rendu-request'] !== '1' || (req.method === 'POST' ? original !== origin : original !== undefined && original !== '' && original !== origin)) {
+    if (req.headers['x-dsh-rendu-request'] !== '1' || (!native && (req.method === 'POST' ? original !== origin : original !== undefined && original !== '' && original !== origin))) {
       return sendJson(res, 403, { error: 'rendu-origin' })
+    }
+    if (origin === PUBLIC_ORIGIN && (!dsh || !await checkAdmin(listener, dsh, AbortSignal.any([peer.signal, shutdown.signal])))) {
+      return sendJson(res, 403, { error: 'rendu-dsh-auth' })
     }
     const mode = req.headers['x-dsh-rendu-mode']
     if (mode !== 'local' && mode !== 'saas') return sendJson(res, 400, { error: 'rendu-mode' })
     const grant = mode === 'saas' ? session() : undefined
     const matched = grant && req.headers['x-dsh-rendu-connection'] === grant.connection ? grant : undefined
     if (action === 'oidc/status' && req.method === 'GET') {
-      return sendJson(res, 200, { authenticated: !!grant, saasAvailable, ...(grant ? { connection: grant.connection } : {}) })
+      const attempt = native ? [...attempts.values()].find(value => value.expiresAt > now() && same(value, binding)) : undefined
+      return sendJson(res, 200, { authenticated: !!grant, saasAvailable, ...(grant ? { connection: grant.connection } : {}),
+        ...(attempt?.result && { authResult: attempt.result }),
+        ...(attempt && !attempt.result && { authPendingMs: attempt.expiresAt - now() }) })
     }
     if (action === 'oidc/logout' && req.method === 'POST' && mode === 'saas') {
       if (!sessionKey || !matched) return sendJson(res, 401, { error: 'rendu-login' })
       cancel()
+      if (native) for (const [key, value] of attempts) if (same(value, binding)) attempts.delete(key)
       grants.delete(sessionKey)
       return send(res, 204, { 'Set-Cookie': [setCookie(origin, 'session', '', 0), setCookie(origin, 'attempt', '', 0)] })
     }
@@ -257,16 +331,17 @@ export function makeRenduAccess(listener: string, connection: Connection, {
       if (!saasAvailable) return sendJson(res, 400, { error: 'rendu-origin' })
       prune()
       cancel()
+      if (native) for (const [key, value] of attempts) if (same(value, binding)) attempts.delete(key)
       if (attempts.size >= 64) return sendJson(res, 429, { error: 'rendu-busy' })
-      const state = random()
-      const nonce = random()
-      const verifier = random()
       const key = random()
-      attempts.set(key, { ...binding, state, nonce, verifier, expiresAt: now() + ATTEMPT_MS, claimed: false })
-      const url = new URL(as.authorization_endpoint!)
-      url.search = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: `${origin}${CALLBACK_PATH}`, response_type: 'code',
-        scope: 'openid', state, nonce, code_challenge_method: 'S256', code_challenge: digest(verifier), prompt: 'login' }).toString()
-      return send(res, 200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': setCookie(origin, 'attempt', key, ATTEMPT_MS / 1000) }, JSON.stringify({ url: url.href }))
+      const ticket = native ? random() : undefined
+      const headers = { host: req.headers.host, cookie: req.headers.cookie }
+      const attempt: Attempt = { ...binding, state: random(), nonce: random(), verifier: random(), ticket, expiresAt: now() + ATTEMPT_MS, claimed: false,
+        ...(native && { desktopSignal: peer.signal }),
+        ...(origin !== PUBLIC_ORIGIN && !native && browser && { verifyBrowser: signal => revalidateBrowser(headers, browser, signal) }) }
+      attempts.set(key, attempt)
+      if (ticket) return sendJson(res, 200, { launchUrl: `${origin}${DESKTOP_START}?ticket=${ticket}`, authPendingMs: ATTEMPT_MS })
+      return send(res, 200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': setCookie(origin, 'attempt', key, ATTEMPT_MS / 1000) }, JSON.stringify({ url: authorizationUrl(attempt) }))
     }
     if (action.startsWith('oidc/')) return sendJson(res, 404, { error: 'not found' })
     if (mode === 'saas' && !matched) return sendJson(res, 401, { error: 'rendu-login' })
@@ -277,6 +352,6 @@ export function makeRenduAccess(listener: string, connection: Connection, {
   }
   return {
     handle,
-    dispose() { shutdown.abort(); attempts.clear(); grants.clear() },
+    dispose() { shutdown.abort(); clearInterval(expiryTimer); attempts.clear(); grants.clear() },
   }
 }
