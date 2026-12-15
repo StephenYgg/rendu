@@ -11,6 +11,8 @@
 
 本地模式不取代 DSH 本身的登录和访问控制。
 
+Desktop 在 SaaS 模式点「用 Auth 账号登录」，再点「在系统浏览器打开授权」。授权后返回任督，面板自动检查登录状态。Desktop 使用当前宿主的 `127.0.0.1` 回调端口；不把云端凭据交给系统浏览器。
+
 ## 开发
 
 ```bash
@@ -19,6 +21,7 @@ npm run build
 ```
 
 Harness 加载编译后的 `lib/rendu.js` 和 `client.js`。改 TypeScript 之后要重新 build，再通过 Plugin Manager 应用这个目录。`npm run check` 运行模型回归及 OIDC 签名、角色和并发测试。
+在 Desktop 会话终端可额外运行 `ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/check-desktop.mjs`，用当前安装的宿主组件、隔离的 SQLite 和合成凭据验证 HTTP 入口，不访问线上身份站或云端数据。
 
 ## OIDC 部署
 
@@ -28,7 +31,7 @@ SaaS 使用和 TodoLedger 相同的 Rauthy 身份站，以及独立客户端 `re
 2. 创建并启用客户端 `rendu`，名称 `任督二脉`。关闭 Confidential，只启用 `authorization_code` 和 S256，允许和默认 scope 均只选 `openid`。不用 secret、refresh token、额外受众或 CORS。回调登记以下完整地址：
    - `https://dsh.stephenyang.site/api/rendu/oidc/callback`
    - `http://127.0.0.1:19003/api/rendu/oidc/callback`
-3. 将 `deploy/nginx-rendu-oidc.limits.inc` 加载到 Nginx `http`，`deploy/nginx-rendu-oidc.server.inc` 和 `deploy/nginx-rendu-oidc.http.inc` 分别加载到 `dsh.stephenyang.site` 的 HTTPS 和 HTTP vhost。先 `nginx -t` 再 reload；不要在通用代理添加专用转发头，也不要在代理日志记录授权码、state 或 Referrer。线上固定由 `127.0.0.2` 代理至 `127.0.0.1:19003`，其他公网 Host 不接受。Rauthy 全局 RFC 8252 允许回环回调端口变化；任督自身只接受当前 19003 监听。
+3. 将 `deploy/nginx-rendu-oidc.limits.inc` 加载到 Nginx `http`，`deploy/nginx-rendu-oidc.server.inc` 和 `deploy/nginx-rendu-oidc.http.inc` 分别加载到 `dsh.stephenyang.site` 的 HTTPS 和 HTTP vhost。先 `nginx -t` 再 reload；不要在通用代理添加专用转发头，也不要在代理日志记录授权码、state 或 Referrer。公网代理仍固定从 `127.0.0.2` 连到 `127.0.0.1:19003`。只有经过 Desktop 认证的本机应用可以用当前实际绑定的 IPv4 回环端口发起授权；这依赖 Rauthy 的 RFC 8252 动态回环端口支持。
 4. 要使用和 TodoLedger 相同的普通用户登录页，在 AuthService 的 Rauthy 配置中把 `rendu` 同时加入 `AUTH_CONSENT_CLIENTS` 和 `AUTH_CONSENT_PORTAL_CLIENTS`，保留已有客户端。任督仍从 OIDC 授权端点发起；身份站先验证请求，再跳转至 `/login` 并保留原授权事务，不直接链接裸 `/login` 或管理后台。
 5. 应用插件后刷新原 DSH 页面。默认本地模式应直接打开现有愿景图；切换到 SaaS，点「用 Auth 账号登录」。确认两个 Auth 账号看到各自的数据；退出 SaaS 后，仍可切回本地。现有 DSH 登录和 TodoLedger 不受影响。
 

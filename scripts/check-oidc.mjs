@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
-import { CALLBACK_PATH, makeProvider, makeRenduAccess } from '../lib/oidc.js'
+import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeProvider, makeRenduAccess } from '../lib/oidc.js'
 import { modelCatalog } from '../lib/rendu.js'
 import { createCloud } from '../lib/cloud.js'
 
@@ -10,9 +10,10 @@ const local = 'http://127.0.0.1:19003'
 const publicOrigin = 'https://dsh.stephenyang.site'
 const issuer = 'https://auth.stephenyang.site/auth/v1/'
 const dsh = `dsh_session=v1.test.${'x'.repeat(43)}`
-const peer = {}
-const connection = { browserPeer: peer, admit: req => req.admitted ? { peer } : { rejection: 401 } }
+const peer = { id: 'fixture-browser', principal: { kind: 'owner' }, signal: new AbortController().signal }
+const browserIdentity = value => value === peer ? value.id : undefined
 const checkAdmin = async (_listener, value) => value === dsh.slice('dsh_session='.length)
+const makeAccess = (listener, options = {}) => makeRenduAccess(listener, { browserIdentity, revalidateBrowser: () => true, checkAdmin, ...options })
 const verifyIdentity = async () => 'fixture-user'
 const grantResult = expiresAt => ({ kind: 'ok', expiresAt, accessToken: 'test', subject: 'fixture-user' })
 function req(action, { method = 'GET', origin = local, cookies, admitted = true, mode = 'saas', generation, query = '' } = {}) {
@@ -34,7 +35,7 @@ async function invoke(access, action, request = req(action), next = key => key) 
   await access.handle(request, {
     writeHead(status, headers) { Object.assign(result, { status, headers }) },
     end(body) { result.body = body },
-  }, action, async key => { result.next = await next(key) })
+  }, action, request.admitted ? request.peer ?? peer : undefined, async key => { result.next = await next(key) })
   return result
 }
 function cookie(res, at = 0) {
@@ -57,7 +58,7 @@ async function start(access, origin = local) {
 }
 
 test('Host denies unauthenticated, untrusted, and cross-origin operations', async () => {
-  const access = makeRenduAccess(local, connection, { checkAdmin })
+  const access = makeAccess(local)
   for (const action of ['state', 'outputs', 'output', 'sessions', 'workspaces', 'models', 'command']) {
     const request = req(action, { method: action === 'command' ? 'POST' : 'GET' })
     const response = await invoke(access, action, request)
@@ -79,7 +80,7 @@ test('Host denies unauthenticated, untrusted, and cross-origin operations', asyn
 
 test('local access works on other loopback ports without an OAuth callback', async () => {
   const listener = 'http://127.0.0.1:18123'
-  const access = makeRenduAccess(listener, connection)
+  const access = makeAccess(listener)
   for (const origin of [listener, 'http://localhost:18123']) {
     assert.deepEqual((await invoke(access, 'state', req('state', { origin, mode: 'local' }))).next, { mode: 'local' })
     const status = await invoke(access, 'oidc/status', req('oidc/status', { origin }))
@@ -87,6 +88,23 @@ test('local access works on other loopback ports without an OAuth callback', asy
     assert.equal((await invoke(access, 'oidc/start', req('oidc/start', { origin, method: 'POST' }))).status, 400)
   }
   access.dispose()
+})
+
+test('private Web callback revalidates the initiating browser before saving', async () => {
+  let valid = true
+  const access = makeAccess(local, {
+    revalidateBrowser: (_headers, identity) => valid && identity === peer.id,
+    verifyIdentity: async () => { valid = false; return 'fixture-user' },
+    exchange: async () => grantResult(Date.now() + 60_000),
+  })
+  try {
+    const { callback } = await start(access)
+    callback.headers['sec-fetch-site'] = 'cross-site'
+    const failed = await invoke(access, 'oidc/callback', callback)
+    assert.equal(failed.status, 200, 'a cross-site return must not redirect through the DSH source fence')
+    assert.match(failed.body, /#rendu-oidc=failed/)
+    assert.equal(cookie(failed), undefined)
+  } finally { access.dispose() }
 })
 
 test('actual code exchange validates S256, signature, nonce, audience and exact role', async () => {
@@ -117,7 +135,7 @@ test('actual code exchange validates S256, signature, nonce, audience and exact 
     }
     return Response.json({ access_token: 'test', token_type: 'Bearer', expires_in: 120, id_token: token })
   })
-  const access = makeRenduAccess(local, connection, { exchange: provider, checkAdmin, verifyIdentity: async (token) => {
+  const access = makeAccess(local, { exchange: provider, verifyIdentity: async (token) => {
     assert.equal(token, 'test')
     return mode === 'subject' ? 'another-user' : 'fixture-user'
   } })
@@ -139,7 +157,7 @@ test('DSH cookie binding, single-spend callback, account generation and logout',
   let calls = 0
   let release
   const latch = new Promise(resolve => { release = resolve })
-  const access = makeRenduAccess(local, connection, { checkAdmin, verifyIdentity, exchange: async () => {
+  const access = makeAccess(local, { verifyIdentity, exchange: async () => {
     calls += 1
     await latch
     return grantResult(Date.now() + 30_000)
@@ -176,7 +194,7 @@ test('DSH cookie binding, single-spend callback, account generation and logout',
 
 test('authorized API concurrency capped and expired grants fail closed', async () => {
   let time = Date.now()
-  const access = makeRenduAccess(local, connection, { verifyIdentity, now: () => time, exchange: async () => grantResult(time + 3000) })
+  const access = makeAccess(local, { verifyIdentity, now: () => time, exchange: async () => grantResult(time + 3000) })
   const { callback } = await start(access)
   const granted = await invoke(access, 'oidc/callback', callback)
   const cookies = cookie(granted)
@@ -196,6 +214,74 @@ test('authorized API concurrency capped and expired grants fail closed', async (
   time += 3000
   assert.equal((await invoke(access, 'state', request)).status, 401)
   assert.deepEqual((await invoke(access, 'state', req('state', { mode: 'local', cookies, generation }))).next, { mode: 'local' })
+  access.dispose()
+})
+
+test('Desktop hands off to the dynamic loopback callback and binds the grant to its admitted Peer', async () => {
+  const origin = 'http://127.0.0.1:49870'
+  const abort = new AbortController()
+  const nativePeer = { ...peer, id: 'native', signal: abort.signal }
+  const credential = `dsh-desktop-session=${'d'.repeat(43)}`
+  let exchanges = 0
+  let exchangeOutcome = 'ok'
+  const access = makeAccess(origin, { desktop: true, verifyIdentity, exchange: async () => {
+    exchanges++
+    return exchangeOutcome === 'role' ? { kind: 'role' } : grantResult(Date.now() + 60_000)
+  } })
+  const native = (action, options = {}) => {
+    const request = req(action, { origin, cookies: credential, ...options })
+    delete request.headers.origin
+    return { ...request, peer: nativePeer }
+  }
+  const invokeNative = (action, options) => invoke(access, action, native(action, options))
+  const status = () => invokeNative('oidc/status').then(result => JSON.parse(result.body))
+  assert.equal((await status()).saasAvailable, true)
+  assert.deepEqual((await invokeNative('state', { mode: 'local' })).next, { mode: 'local' })
+  assert.equal((await invokeNative('state', { mode: 'local', admitted: false })).status, 403)
+  const web = await invoke(access, 'oidc/status', req('oidc/status', { origin }))
+  assert.equal(JSON.parse(web.body).saasAvailable, false, 'only the Desktop carrier uses dynamic loopback callbacks')
+  async function launch() {
+    const started = await invokeNative('oidc/start', { method: 'POST' })
+    assert.equal(started.status, 200)
+    assert.equal(cookie(started), undefined)
+    const url = new URL(JSON.parse(started.body).launchUrl)
+    assert.equal(url.origin, origin)
+    assert.equal(url.pathname, DESKTOP_START)
+    const navigation = req('oidc/desktop/start', { origin, admitted: false, query: url.search })
+    const opened = await invoke(access, 'oidc/desktop/start', navigation)
+    assert.equal(opened.status, 303)
+    assert.equal((await invoke(access, 'oidc/desktop/start', navigation)).status, 400)
+    const authorization = new URL(opened.headers.Location)
+    assert.equal(authorization.searchParams.get('redirect_uri'), origin + CALLBACK_PATH)
+    const query = '?' + new URLSearchParams({ state: authorization.searchParams.get('state'), iss: issuer, code: 'test' })
+    const callback = req('oidc/callback', { origin, query, cookies: cookie(opened), admitted: false })
+    callback.headers['sec-fetch-site'] = 'cross-site'
+    return callback
+  }
+  exchangeOutcome = 'role'
+  const denied = await launch()
+  assert.equal((await invoke(access, 'oidc/callback', denied)).headers.Location, DESKTOP_DONE)
+  assert.equal((await status()).authResult, 'role')
+  exchangeOutcome = 'ok'
+  const callback = await launch()
+  assert.equal((await status()).authResult, undefined)
+  const completed = await invoke(access, 'oidc/callback', callback)
+  assert.equal(completed.headers.Location, DESKTOP_DONE)
+  assert.equal(completed.headers['Set-Cookie'].length, 1, 'external browser only receives attempt cookie cleanup')
+  assert.match(completed.headers['Set-Cookie'][0], /Max-Age=0$/)
+  await invoke(access, 'oidc/callback', callback)
+  assert.equal(exchanges, 2)
+  const { connection } = await status()
+  assert.equal(typeof connection, 'string')
+  const different = { ...native('state', { generation: connection }), peer: { ...nativePeer, id: 'other-native' } }
+  assert.equal((await invoke(access, 'state', different)).status, 401)
+  assert.deepEqual((await invokeNative('state', { generation: connection })).next, { mode: 'saas', accessToken: 'test' })
+  assert.equal((await invokeNative('oidc/logout', { method: 'POST', generation: connection })).status, 204)
+  assert.equal((await status()).authenticated, false)
+  const revoked = await launch()
+  abort.abort()
+  assert.equal((await invoke(access, 'oidc/callback', revoked)).headers.Location, DESKTOP_DONE)
+  assert.equal(exchanges, 2)
   access.dispose()
 })
 

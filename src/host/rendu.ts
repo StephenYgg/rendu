@@ -10,10 +10,10 @@ import { fileURLToPath } from 'node:url'
 import { brief, emptyState, normalizeState, reduce, snapshot, type AtlasState } from './model.js'
 import { associateProduced, importSessionHistory, producedFromText, producedFromToolCall, readStoredOutput, rememberOutput, storedOutputs, type FoundOutput } from './outputs.js'
 import { RenduStore } from './store.js'
-import { makeRenduAccess, ROUTE_PREFIX, sendJson } from './oidc.js'
+import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeRenduAccess, ROUTE_PREFIX, sendJson, type RenduPeer } from './oidc.js'
 import { cloud, CloudError } from './cloud.js'
 
-export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController', 'llm']
+export const inject = ['webServer', 'connection', 'connection.authentication', 'tools', 'systemPrompt', 'sessionController', 'llm']
 export { ROUTE_PREFIX }
 
 const PROMPT = [
@@ -27,18 +27,42 @@ export function apply(ctx: RenduContext): void {
   const service = new RenduService(store, () => runningSessionIds(ctx), (sessionId) => readSession(ctx, sessionId))
   ctx.effect(() => {
     let disposed = false
-    const access = makeRenduAccess(ctx.webServer.getOrigin(), ctx.connection)
+    const profile = ctx.get('profileContext') as { name?: string } | undefined
+    const desktop = process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
+    const browserIdentity = (peer: RenduPeer) => {
+      const hub = ctx.get('deviceHub') as { lookup(peer: RenduPeer): { id: string } | undefined } | undefined
+      return hub?.lookup(peer)?.id
+    }
+    const access = makeRenduAccess(ctx.webServer.getOrigin(), {
+      desktop, browserIdentity,
+      revalidateBrowser(headers, identity, signal) {
+        const { peer } = ctx.connection.authentication.authenticate({ headers, signal }) as { peer?: RenduPeer }
+        return peer?.principal.kind === 'owner' && !peer.signal.aborted && browserIdentity(peer) === identity
+      },
+    })
+    // Only the exact browser navigation paths have their own proof (an OAuth
+    // transaction or one-time launch ticket). All application APIs stay protected.
+    const disposeNavigation = ctx.on('webserver/request', async (req, res, next) => {
+      const path = req.url?.split('?')[0]
+      if (path === CALLBACK_PATH || (desktop && (path === DESKTOP_START || path === DESKTOP_DONE))) {
+        return access.handle(req, res, path.slice(ROUTE_PREFIX.length + 1), undefined, async () => {})
+      }
+      return next()
+    })
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
-      async handler(req, res) {
+      auth: 'required',
+      async handler(req, res, peer) {
+        if (peer?.principal.kind !== 'owner' || peer.signal.aborted) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         if (url.pathname !== ROUTE_PREFIX && !url.pathname.startsWith(`${ROUTE_PREFIX}/`)) {
           return sendJson(res, 404, { error: 'not found' })
         }
         const action = url.pathname.slice(ROUTE_PREFIX.length + 1)
         if (req.method === 'GET' && action.startsWith('asset/')) return sendFigure(res, action.slice('asset/'.length))
-        await access.handle(req, res, action, source => source.mode === 'saas'
+        if (action === 'oidc/callback' || action.startsWith('oidc/desktop/')) return sendJson(res, 404, { error: 'not found' })
+        await access.handle(req, res, action, peer, source => source.mode === 'saas'
           ? handleCloud(req, res, action, source.accessToken)
           : handle(ctx, service, req, res, url, action))
       },
@@ -56,6 +80,7 @@ export function apply(ctx: RenduContext): void {
       disposed = true
       disposeEvents()
       disposeRoute()
+      disposeNavigation()
       access.dispose()
       disposeTool()
       disposePrompt()
@@ -137,12 +162,16 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 interface RenduContext {
   effect(callback: () => void | (() => void) | Promise<void>, label?: string): () => void
   on(name: 'session/event', listener: (session: SessionEventSource, event: SessionLogEvent) => void): () => void
+  on(name: 'webserver/request', listener: (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => Promise<void>): () => void
   get(name: string): unknown
   webServer: {
     getOrigin(): string
-    register(route: { kind: 'prefix', path: string, handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }): () => void
+    register(route: { kind: 'prefix', path: string, auth: 'required', handler: (req: IncomingMessage, res: ServerResponse, peer?: RenduPeer) => void | Promise<void> }): () => void
   }
-  connection: Parameters<typeof makeRenduAccess>[1]
+  connection: {
+    allowsRemoteAuthorities: boolean
+    authentication: { authenticate(request: { headers: IncomingMessage['headers'], signal: AbortSignal }): { peer?: RenduPeer } | { rejection: number } }
+  }
   tools: { register(definition: unknown): () => void }
   systemPrompt: { section(section: { name: string, order: number, interpolate?: boolean, text: string }): () => void }
   sessionController: {
