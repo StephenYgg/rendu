@@ -8,3 +8,4 @@ client.js
 *.sqlite-shm
 assets/*.jpg
 assets/*.png
+superpowers/

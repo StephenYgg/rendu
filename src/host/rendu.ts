@@ -4,14 +4,17 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { brief, emptyState, normalizeState, reduce, snapshot, type AtlasState } from './model.js'
 import { associateProduced, importSessionHistory, producedFromText, producedFromToolCall, readStoredOutput, rememberOutput, storedOutputs, type FoundOutput } from './outputs.js'
 import { RenduStore } from './store.js'
+import { makeRenduAccess, ROUTE_PREFIX, sendJson } from './oidc.js'
 
-export const inject = ['webServer', 'tools', 'systemPrompt', 'sessionController']
-export const ROUTE_PREFIX = '/api/rendu'
+export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController']
+export { ROUTE_PREFIX }
+type Access = ReturnType<typeof makeRenduAccess>
 
 const PROMPT = [
   'Rendu (`rendu`) stores a hierarchical vision. Each project has one root vision.',
@@ -24,12 +27,21 @@ export function apply(ctx: RenduContext): void {
   const service = new RenduService(store, () => runningSessionIds(ctx), (sessionId) => readSession(ctx, sessionId))
   ctx.effect(() => {
     let disposed = false
+    const access = makeRenduAccess(ctx.webServer.getOrigin(), ctx.connection)
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
-      handler: (req, res) => handle(ctx, service, req, res),
+      async handler(req, res) {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (url.pathname !== ROUTE_PREFIX && !url.pathname.startsWith(`${ROUTE_PREFIX}/`)) {
+          return sendJson(res, 404, { error: 'not found' })
+        }
+        const action = url.pathname.slice(ROUTE_PREFIX.length + 1)
+        if (req.method === 'GET' && action.startsWith('asset/')) return sendFigure(res, action.slice('asset/'.length))
+        await access.handle(req, res, action, grant => handle(ctx, service, req, res, url, action, id => access.delegate(id, grant)))
+      },
     })
-    const disposeTool = ctx.tools.register(toolDefinition(service))
+    const disposeTool = ctx.tools.register(toolDefinition(service, access))
     const disposeEvents = ctx.on('session/event', (session, event) => noteSessionEvent(service, session, event))
     void backfillUnwatched(service, () => disposed)
     const disposePrompt = ctx.systemPrompt.section({
@@ -42,6 +54,7 @@ export function apply(ctx: RenduContext): void {
       disposed = true
       disposeEvents()
       disposeRoute()
+      access.dispose()
       disposeTool()
       disposePrompt()
       store.close()
@@ -123,7 +136,11 @@ interface RenduContext {
   effect(callback: () => void | (() => void) | Promise<void>, label?: string): () => void
   on(name: 'session/event', listener: (session: SessionEventSource, event: SessionLogEvent) => void): () => void
   get(name: string): unknown
-  webServer: { register(route: { kind: 'prefix', path: string, handler: (req: IncomingRequest, res: ServerResponse) => void | Promise<void> }): () => void }
+  webServer: {
+    getOrigin(): string
+    register(route: { kind: 'prefix', path: string, handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }): () => void
+  }
+  connection: Parameters<typeof makeRenduAccess>[1]
   tools: { register(definition: unknown): () => void }
   systemPrompt: { section(section: { name: string, order: number, interpolate?: boolean, text: string }): () => void }
   sessionController: {
@@ -136,16 +153,6 @@ interface RenduContext {
     page?(request: { address: { kind: 'session', sessionId: string }, throughSeq: number, beforeSeq?: number, maxMessages?: number }, signal: AbortSignal): Promise<{ records?: Array<{ event?: unknown }>, hasMore?: boolean }>
   }
   logger?: { warn?: (message: string) => void }
-}
-
-interface IncomingRequest extends AsyncIterable<Uint8Array | string> {
-  url?: string
-  method?: string
-}
-
-interface ServerResponse {
-  writeHead(status: number, headers: Record<string, string | number>): void
-  end(body?: string | Uint8Array): void
 }
 
 interface SessionSummary {
@@ -257,7 +264,7 @@ class RenduService {
   }
 }
 
-function toolDefinition(service: RenduService) {
+function toolDefinition(service: RenduService, access: Access) {
   return {
     name: 'rendu',
     description: '读取或更新任督二脉愿景图。执行、拆分或判断节点前，先用 action=brief 看核心宗旨、上级链路、兄弟分支和已关联会话。进度由你判断，用 update_node 写入；到 100 会变成完成待确认，不要直接标完成。用 link_session 关联已有会话。不能删除主节点。',
@@ -308,7 +315,8 @@ function toolDefinition(service: RenduService) {
       const action = args && typeof args === 'object' ? (args as { action?: unknown }).action : ''
       return action === 'list' || action === 'brief'
     },
-    async execute(args: unknown) {
+    async execute(args: unknown, exec?: { agent?: { id?: string } }) {
+      access.assertDelegated(exec?.agent?.id)
       return runTool(service, args && typeof args === 'object' ? args as Record<string, unknown> : {})
     },
   }
@@ -357,12 +365,10 @@ async function runTool(service: RenduService, args: Record<string, unknown>) {
   return { ok: true, text, result: saved.result }
 }
 
-async function handle(ctx: RenduContext, service: RenduService, req: IncomingRequest, res: ServerResponse) {
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-  const action = url.pathname.slice(ROUTE_PREFIX.length).replace(/^\/+|\/+$/g, '')
-  const method = String(req.method ?? 'GET').toUpperCase()
+async function handle(ctx: RenduContext, service: RenduService, req: IncomingMessage, res: ServerResponse,
+  url: URL, action: string, delegate: (id: string) => void) {
+  const method = req.method
   try {
-    if (method === 'GET' && action.startsWith('asset/')) return sendFigure(res, action.slice('asset/'.length))
     if (method === 'GET' && (action === '' || action === 'state')) return sendJson(res, 200, await service.snapshot())
     if (method === 'GET' && action === 'sessions') return sendJson(res, 200, { sessions: await listSessions(ctx) })
     if (method === 'GET' && action === 'workspaces') return sendJson(res, 200, { workspaces: listWorkspaces(ctx) })
@@ -378,10 +384,13 @@ async function handle(ctx: RenduContext, service: RenduService, req: IncomingReq
       return sendJson(res, 200, await readStoredOutput(doc))
     }
     if (method === 'POST' && action === 'command') {
+      if (req.headers['content-type']?.split(';', 1)[0]?.trim() !== 'application/json') {
+        return sendJson(res, 415, { error: '请求格式不正确' })
+      }
       const body = await readJson(req)
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求格式不正确')
       const command = body as Record<string, unknown>
-      if (command.action === 'dispatch') return sendJson(res, 200, await dispatchNode(ctx, service, command))
+      if (command.action === 'dispatch') return sendJson(res, 200, await dispatchNode(ctx, service, command, delegate))
       if (command.action === 'import_legacy') return sendJson(res, 200, await service.importLegacy(command.state))
       const saved = await service.mutate(command)
       if (command.action === 'link_session') {
@@ -397,7 +406,7 @@ async function handle(ctx: RenduContext, service: RenduService, req: IncomingReq
   }
 }
 
-async function dispatchNode(ctx: RenduContext, service: RenduService, body: Record<string, unknown>) {
+async function dispatchNode(ctx: RenduContext, service: RenduService, body: Record<string, unknown>, delegate: (id: string) => void) {
   const nodeId = String(body.nodeId ?? '')
   const text = await service.textBrief(nodeId)
   const view = await service.snapshot()
@@ -418,6 +427,7 @@ async function dispatchNode(ctx: RenduContext, service: RenduService, body: Reco
     '',
     text,
   ].join('\n')
+  delegate(sessionId)
   try {
     await ctx.sessionController.prompt({
       requestId: randomUUID(),
@@ -558,7 +568,7 @@ function sessionTitle(item: SessionSummary): string {
   return id.length > 8 ? id.slice(0, 8) : id
 }
 
-async function readJson(req: IncomingRequest): Promise<unknown> {
+async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
@@ -596,16 +606,6 @@ function sendFigure(res: ServerResponse, name: string): void {
     }
   }
   sendJson(res, 404, { error: '没有这张图' })
-}
-
-function sendJson(res: ServerResponse, status: number, value: unknown): void {
-  const body = `${JSON.stringify(value)}\n`
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(body),
-  })
-  res.end(body)
 }
 
 export type { AtlasState }

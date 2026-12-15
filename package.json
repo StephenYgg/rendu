@@ -1,6 +1,6 @@
 {
   "name": "@local/rendu",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Rendu breaks a vision into a goal tree for DeepSeek Harness and keeps Agent conversations linked.",
@@ -16,13 +16,18 @@
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
+    "deploy/*.inc",
     "rendu.svg",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.host.json && tsc -p tsconfig.client.json && node -e \"require('node:fs').copyFileSync('build/rendu.js','client.js')\"",
     "typecheck": "tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "check": "npm run build && node scripts/check-model.mjs"
+    "check": "npm run build && node scripts/check-model.mjs && node --test scripts/check-oidc.mjs"
+  },
+  "dependencies": {
+    "jose": "6.2.18",
+    "oauth4webapi": "3.8.9"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

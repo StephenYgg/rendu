@@ -22,6 +22,7 @@ interface SlotCtx {
     register(options: Record<string, unknown>, component: unknown): () => void
   }
   uiWorkspace?: { openSession(sessionId: string): void }
+  layout: { selectPanel(id: string): void }
 }
 
 const loader = (window as unknown as { __ModuleLoader__: { load(def: { id: string, factory(require: (id: string) => ReactNs): unknown }): void } }).__ModuleLoader__
@@ -54,6 +55,13 @@ loader.load({
       emptyBody: '每个项目只有一个主节点，就是核心宗旨。子节点都为了完成它而存在。',
       recommended: '建议拆四层：宗旨、目标、举措、任务。最多六层，再深图面就难读。',
       loading: '正在读取任督二脉…',
+      signIn: '用 Auth 账号登录',
+      signOut: '退出任督',
+      signInHint: '需要有 rendu 角色的账号才能访问任督二脉。',
+      signInDenied: '当前账号没有 rendu 角色。请换一个账号，或联系管理员。',
+      signInFailed: '未能完成任督登录，请重试。',
+      dshSignInRequired: '请先登录当前 DeepSeek Harness，再打开任督二脉。',
+      authBusy: '请求过多，请稍后重试。',
       retry: '重试',
       overview: '总览',
       hideOverview: '隐藏总览',
@@ -208,6 +216,13 @@ loader.load({
       emptyBody: 'Each project has one root: the vision everything else exists to serve.',
       recommended: 'Four levels work best: vision, outcome, initiative, task. Six is the limit.',
       loading: 'Loading Rendu…',
+      signIn: 'Sign in with Auth',
+      signOut: 'Sign out of Rendu',
+      signInHint: 'Rendu requires an account with the rendu role.',
+      signInDenied: 'This account does not have the rendu role. Use another account or ask your administrator.',
+      signInFailed: 'Rendu sign-in did not complete. Try again.',
+      dshSignInRequired: 'Sign in to this DeepSeek Harness before opening Rendu.',
+      authBusy: 'Too many requests. Try again shortly.',
       retry: 'Retry',
       overview: 'Overview',
       hideOverview: 'Hide overview',
@@ -586,14 +601,15 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
     async function api(path: string, method: string, body?: unknown) {
       const response = await fetch(path ? `${API}/${path}` : API, {
         method,
-        headers: body ? { 'content-type': 'application/json' } : undefined,
+        headers: { 'x-dsh-rendu-request': '1', ...(body ? { 'content-type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
+        cache: 'no-store',
       })
       const raw = await response.text()
       let value: { error?: string } | null = null
       try { value = raw ? JSON.parse(raw) as { error?: string } : null } catch { value = { error: raw } }
       if (!response.ok) throw new Error(value?.error || `HTTP ${response.status}`)
-      return value as Snapshot & { sessions?: SessionRow[], workspaces?: GroupRow[], snapshot?: Snapshot, result?: { rootId?: string, nodeId?: string, warning?: string } }
+      return value as Snapshot & { authenticated?: boolean, url?: string, sessions?: SessionRow[], workspaces?: GroupRow[], snapshot?: Snapshot, result?: { rootId?: string, nodeId?: string, warning?: string } }
     }
     function GlassIcon(props: { plus: boolean }) {
       return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
@@ -636,8 +652,64 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         h('circle', { cx: 17, cy: 12, r: 1.6, fill: 'currentColor' })))
     }
 
-    function App(props: { locale: LocaleFace, translate: (key: string) => string, openSession: (sessionId: string) => void }) {
-      const { locale, translate, openSession } = props
+    type AppProps = { locale: LocaleFace, translate: (key: string) => string, openSession: (sessionId: string) => void }
+    let loginResult = ''
+    function AccessPanel(props: AppProps) {
+      const [allowed, setAllowed] = React.useState<boolean | null>(null)
+      const [error, setError] = React.useState(() => {
+        const result = loginResult
+        loginResult = ''
+        return result === 'role' ? 'signInDenied' : result === 'busy' ? 'authBusy' : result === 'failed' ? 'signInFailed' : ''
+      })
+      const [busy, setBusy] = React.useState(false)
+      const [, refreshLocale] = React.useState(0)
+      React.useEffect(() => props.locale.subscribe(() => refreshLocale(n => n + 1)), [props.locale])
+      const logoutPending = React.useRef(false)
+      const check = React.useCallback(async () => {
+        try {
+          const value = await api('oidc/status', 'GET')
+          if (!logoutPending.current) setAllowed(value.authenticated === true)
+        } catch (err) {
+          if (logoutPending.current) return
+          setAllowed(false)
+          setError(err instanceof Error && err.message === 'rendu-dsh-auth' ? 'dshSignInRequired' : 'signInFailed')
+        }
+      }, [])
+      React.useEffect(() => { void check() }, [check])
+      const expire = React.useCallback(() => setAllowed(false), [])
+      async function login() {
+        setBusy(true)
+        setError('')
+        try {
+          const value = await api('oidc/start', 'POST', {})
+          if (!value.url) throw new Error('missing authorization URL')
+          window.location.assign(value.url)
+        } catch (err) {
+          setError(err instanceof Error && err.message === 'rendu-busy' ? 'authBusy' : 'signInFailed')
+          setBusy(false)
+        }
+      }
+      async function logout() {
+        logoutPending.current = true
+        try {
+          await api('oidc/logout', 'POST', {})
+          setError('')
+          setAllowed(false)
+        } finally { logoutPending.current = false }
+      }
+      if (allowed) return h(App, { ...props, expire, logout })
+      const tr = props.translate
+      return h('div', { className: 'rd-page' }, h('style', null, CSS),
+        h('div', { className: 'rd-empty' },
+          h('div', { className: 'rd-kicker' }, tr('nav')),
+          h('h2', null, tr(allowed === null ? 'loading' : 'signIn')),
+          allowed === false ? h('p', { className: 'rd-muted' }, tr('signInHint')) : null,
+          error ? h('p', { role: 'alert' }, tr(error)) : null,
+          allowed === false ? h('button', { className: 'rd-button primary', type: 'button', disabled: busy || error === 'dshSignInRequired', onClick: () => { void login() } }, tr('signIn')) : null))
+    }
+
+    function App(props: AppProps & { expire: () => void, logout: () => Promise<void> }) {
+      const { locale, translate, openSession, expire } = props
       const [revision, setRevision] = React.useState(0)
       const [snapshot, setSnapshot] = React.useState<Snapshot | null>(null)
       const [error, setError] = React.useState('')
@@ -681,11 +753,13 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           setPulse((value) => value + 1)
         } catch (err) {
           if (seen !== epoch.current) return
-          setError(err instanceof Error ? err.message : String(err))
+          if (err instanceof Error && ['rendu-login', 'rendu-dsh-auth', 'unauthorized'].includes(err.message)) expire()
+          else setError(err instanceof Error ? err.message : String(err))
         } finally {
           if (seen === epoch.current) setBooting(false)
         }
-      }, [])
+      }, [expire])
+      React.useEffect(() => () => window.clearTimeout(saveTimer.current), [])
       const agentLive = nodes.some((node) => node.sessions.some((link) => link.running))
       const idleSeconds = snapshot?.settings.idleRefreshSeconds ?? 30
       const runningSeconds = snapshot?.settings.runningRefreshSeconds ?? 10
@@ -960,6 +1034,10 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           }, snapshot.projects.map((project) => h('option', { key: project.id, value: project.id }, `${project.title} · ${project.progressLabel}`))) : null,
           h('button', { className: 'rd-button', type: 'button', onClick: () => setDialog({ type: 'project' }) }, tr('newProject')),
           h('button', { className: 'rd-button', type: 'button', onClick: () => setPage('manage') }, tr('viewMore')),
+          h('button', { className: 'rd-button', type: 'button', disabled: busy, onClick: () => {
+            setBusy(true)
+            void props.logout().catch(() => { setError(tr('signInFailed')); setBusy(false) })
+          } }, tr('signOut')),
           h('button', { className: 'rd-button rd-icon-button', type: 'button', 'aria-label': tr('settings'), title: tr('settings'), onClick: () => setDialog({ type: 'settings' }) }, h(GearIcon)),
           h('button', {
             className: 'rd-button rd-icon-button',
@@ -1470,7 +1548,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
               h('button', { className: 'rd-button', type: 'button', onClick: props.onClose }, tr('close')))),
           dialog.truncated ? h('p', { className: 'rd-muted' }, tr('outputTruncated')) : null,
           h('div', { className: 'rd-preview' },
-            kind === 'html' && dialog.url ? h('iframe', { sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups', src: dialog.url, title: dialog.title || 'HTML' }) : null,
+            kind === 'html' && dialog.url ? h('iframe', { sandbox: 'allow-scripts allow-forms allow-popups', referrerPolicy: 'no-referrer', src: dialog.url, title: dialog.title || 'HTML' }) : null,
             kind === 'html' && !dialog.url ? h('iframe', { sandbox: 'allow-scripts', srcDoc: dialog.text || '', title: dialog.title || 'HTML' }) : null,
             kind === 'csv' ? h(CsvTable, { text: dialog.text || '' }) : null,
             kind === 'markdown' ? h(MarkdownView, { text: dialog.text || '' }) : null)))
@@ -1523,7 +1601,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
     }
 
     return {
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'layout'],
       apply(ctx: SlotCtx) {
         const translate = ctx.locale.bind('rendu')
         ctx.effect(() => {
@@ -1532,7 +1610,16 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           return () => { disposeZh(); disposeEn() }
         }, 'rendu: locale')
         const openSession = (sessionId: string) => ctx.uiWorkspace?.openSession(sessionId)
-        ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL }, () => h(App, { locale: ctx.locale, translate, openSession })))
+        ctx.slots.inject('main', () => {
+          const dispose = ctx.slots.register({ name: 'main', key: PANEL }, () => h(AccessPanel, { locale: ctx.locale, translate, openSession }))
+          const match = /^#rendu-oidc=(ok|role|failed|busy)$/.exec(window.location.hash)
+          if (match) {
+            loginResult = match[1] || ''
+            history.replaceState(history.state, '', `${location.pathname}${location.search}`)
+            ctx.layout.selectPanel(PANEL)
+          }
+          return dispose
+        })
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL, order: 18, label: () => translate('nav'),
         }, PanelIcon))
