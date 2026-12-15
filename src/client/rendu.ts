@@ -33,6 +33,7 @@ loader.load({
     const React = require('react')
     const h = React.createElement
     const PANEL = 'rendu'
+    const MODE_KEY = 'dsh:rendu:mode'
     const CARD_W = 236
     const CARD_H = 148
     const API = '/api/rendu'
@@ -56,7 +57,16 @@ loader.load({
       recommended: '建议拆四层：宗旨、目标、举措、任务。最多六层，再深图面就难读。',
       loading: '正在读取任督二脉…',
       signIn: '用 Auth 账号登录',
-      signOut: '退出任督',
+      signOut: '退出云端账号',
+      dataMode: '数据模式',
+      modeLocal: '本地模式',
+      modeSaas: 'SaaS 模式',
+      localData: '数据保存在此 DSH 主机的 SQLite，不需要 Auth 登录。',
+      cloudData: '数据保存在云端，按 Auth 账号隔离。不会复制或同步本地数据。',
+      cloudScope: 'Agent 会话和主机产出请在本地模式管理。',
+      loadingAuth: '正在检查云端登录状态…',
+      cloudUnavailable: '无法访问云端任督，本地数据未受影响。',
+      cloudUnsupported: '此 DSH 地址未配置云端登录。请用已登记的 DSH 地址打开任督。',
       signInHint: '需要有 rendu 角色的账号才能访问任督二脉。',
       signInDenied: '当前账号没有 rendu 角色。请换一个账号，或联系管理员。',
       signInFailed: '未能完成任督登录，请重试。',
@@ -221,7 +231,16 @@ loader.load({
       recommended: 'Four levels work best: vision, outcome, initiative, task. Six is the limit.',
       loading: 'Loading Rendu…',
       signIn: 'Sign in with Auth',
-      signOut: 'Sign out of Rendu',
+      signOut: 'Sign out of cloud',
+      dataMode: 'Data source',
+      modeLocal: 'Local mode',
+      modeSaas: 'SaaS mode',
+      localData: 'Data stays in SQLite on this DSH host. No Auth sign-in required.',
+      cloudData: 'Cloud data belongs to your Auth account. Local data is not copied or synced.',
+      cloudScope: 'Agent sessions and host outputs are managed in local mode.',
+      loadingAuth: 'Checking cloud sign-in…',
+      cloudUnavailable: 'Cannot reach Rendu cloud. Local data was not changed.',
+      cloudUnsupported: 'Cloud sign-in is not configured for this address. Open Rendu at a registered DSH address.',
       signInHint: 'Rendu requires an account with the rendu role.',
       signInDenied: 'This account does not have the rendu role. Use another account or ask your administrator.',
       signInFailed: 'Rendu sign-in did not complete. Try again.',
@@ -380,6 +399,9 @@ loader.load({
 .rd-page{position:relative;height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit}
 .rd-header{display:flex;align-items:center;gap:8px;min-height:56px;padding:8px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);-webkit-app-region:drag;app-region:drag;user-select:none}
 .rd-header button,.rd-header select,.rd-header input,.rd-header a{-webkit-app-region:no-drag;app-region:no-drag}
+.rd-modebar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:6px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+.rd-modebar .rd-muted{font-size:12px}
+.rd-panel-body{position:relative;flex:1;min-height:0}
 .rd-mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);flex:none}
 .rd-title{font-size:15px;font-weight:600;line-height:1.2}
 .rd-subtitle{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.4;max-width:420px}
@@ -606,22 +628,37 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       if (due.state === 'due') return text(translate, 'dueToday')
       return text(translate, 'overdue', { n: Math.abs(due.offset ?? 0) })
     }
-    async function api(path: string, method: string, body?: unknown) {
+    type Mode = 'local' | 'saas'
+    class RenduApiError extends Error {
+      constructor(readonly status: number, message: string) { super(message) }
+    }
+    async function request(mode: Mode, path: string, method: string, body?: unknown, connection?: string) {
       const response = await fetch(path ? `${API}/${path}` : API, {
         method,
-        headers: { 'x-dsh-rendu-request': '1', ...(body ? { 'content-type': 'application/json' } : {}) },
+        headers: {
+          'x-dsh-rendu-request': '1', 'x-dsh-rendu-mode': mode,
+          ...(connection ? { 'x-dsh-rendu-connection': connection } : {}),
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
         body: body ? JSON.stringify(body) : undefined,
         cache: 'no-store',
       })
       const raw = await response.text()
       let value: { error?: string } | null = null
-      try { value = raw ? JSON.parse(raw) as { error?: string } : null } catch { value = { error: raw } }
-      if (!response.ok) throw new Error(value?.error || `HTTP ${response.status}`)
+      try { value = raw ? JSON.parse(raw) as { error?: string } : null } catch { /* Upstream may return an HTML error page. */ }
+      if (!response.ok) throw new RenduApiError(response.status, value?.error || `HTTP ${response.status}`)
       return value as Snapshot & {
-        authenticated?: boolean, url?: string, sessions?: SessionRow[], workspaces?: GroupRow[],
+        authenticated?: boolean, saasAvailable?: boolean, connection?: string, url?: string, sessions?: SessionRow[], workspaces?: GroupRow[],
         models?: ModelChoice[], providers?: Array<{ id: string, name: string }>, snapshot?: Snapshot,
         result?: { rootId?: string, nodeId?: string, warning?: string, model?: string, reasoningEffort?: string },
       }
+    }
+    const localApi = (path: string, method: string, body?: unknown) => request('local', path, method, body)
+    function storedMode(): Mode {
+      try { return window.localStorage.getItem(MODE_KEY) === 'saas' ? 'saas' : 'local' } catch { return 'local' }
+    }
+    function rememberMode(mode: Mode) {
+      try { window.localStorage.setItem(MODE_KEY, mode) } catch { /* The panel still works without persistent preferences. */ }
     }
     function GlassIcon(props: { plus: boolean }) {
       return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
@@ -666,62 +703,97 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
 
     type AppProps = { locale: LocaleFace, translate: (key: string) => string, openSession: (sessionId: string) => void }
     let loginResult = ''
-    function AccessPanel(props: AppProps) {
-      const [allowed, setAllowed] = React.useState<boolean | null>(null)
+    function ModePanel(props: AppProps) {
+      const [mode, setMode] = React.useState<Mode>(() => loginResult ? 'saas' : storedMode())
+      const [, refreshLocale] = React.useState(0)
+      React.useEffect(() => props.locale.subscribe(() => refreshLocale(n => n + 1)), [props.locale])
+      function selectMode(event: Event) {
+        const next = (event.target as HTMLSelectElement).value === 'saas' ? 'saas' : 'local'
+        rememberMode(next)
+        setMode(next)
+      }
+      const tr = props.translate
+      return h('div', { className: 'rd-page' }, h('style', null, CSS),
+        h('div', { className: 'rd-modebar' },
+          h('label', { className: 'rd-row' }, tr('dataMode'),
+            h('select', { className: 'rd-select', value: mode, onChange: selectMode },
+              h('option', { value: 'local' }, tr('modeLocal')), h('option', { value: 'saas' }, tr('modeSaas')))),
+          h('span', { className: 'rd-muted', role: 'status' }, mode === 'saas' ? tr('cloudData') : tr('localData'))),
+        h('div', { className: 'rd-panel-body' }, mode === 'local'
+          ? h(App, { ...props, key: 'local', mode, api: localApi })
+          : h(CloudAccess, { ...props, key: 'saas' })))
+    }
+
+    function sessionEnded(error: unknown) {
+      return error instanceof RenduApiError && (error.status === 401 || ['rendu-login', 'rendu-dsh-auth', 'rendu-connection', 'unauthorized'].includes(error.message))
+    }
+    function CloudAccess(props: AppProps) {
+      const [connection, setConnection] = React.useState<string | null>(null)
+      const [access, setAccess] = React.useState<'checking' | 'ready' | 'unsupported' | 'error'>('checking')
       const [error, setError] = React.useState(() => {
         const result = loginResult
         loginResult = ''
         return result === 'role' ? 'signInDenied' : result === 'busy' ? 'authBusy' : result === 'failed' ? 'signInFailed' : ''
       })
       const [busy, setBusy] = React.useState(false)
-      const [, refreshLocale] = React.useState(0)
-      React.useEffect(() => props.locale.subscribe(() => refreshLocale(n => n + 1)), [props.locale])
-      const logoutPending = React.useRef(false)
-      const check = React.useCallback(async () => {
-        try {
-          const value = await api('oidc/status', 'GET')
-          if (!logoutPending.current) setAllowed(value.authenticated === true)
-        } catch (err) {
-          if (logoutPending.current) return
-          setAllowed(false)
-          setError(err instanceof Error && err.message === 'rendu-dsh-auth' ? 'dshSignInRequired' : 'signInFailed')
-        }
-      }, [])
-      React.useEffect(() => { void check() }, [check])
-      const expire = React.useCallback(() => setAllowed(false), [])
+      const [statusRetry, setStatusRetry] = React.useState(0)
+      const alive = React.useRef(false)
+      React.useEffect(() => {
+        let current = true
+        alive.current = true
+        void request('saas', 'oidc/status', 'GET').then((value) => {
+          if (!current) return
+          if (value.saasAvailable === false) { setAccess('unsupported'); return }
+          setConnection(value.authenticated === true ? value.connection || null : null)
+          setAccess('ready')
+        }).catch((err: unknown) => {
+          if (!current) return
+          setAccess('error')
+          setError(sessionEnded(err) ? 'dshSignInRequired' : 'cloudUnavailable')
+        })
+        return () => { current = false; alive.current = false }
+      }, [statusRetry])
+      const expire = React.useCallback(() => setConnection(null), [])
+      const api = React.useCallback((path: string, method: string, body?: unknown) => request('saas', path, method, body, connection || undefined), [connection])
       async function login() {
         setBusy(true)
         setError('')
         try {
-          const value = await api('oidc/start', 'POST', {})
+          const value = await request('saas', 'oidc/start', 'POST', {})
           if (!value.url) throw new Error('missing authorization URL')
-          window.location.assign(value.url)
+          if (alive.current) window.location.assign(value.url)
         } catch (err) {
+          if (!alive.current) return
           setError(err instanceof Error && err.message === 'rendu-busy' ? 'authBusy' : 'signInFailed')
           setBusy(false)
         }
       }
       async function logout() {
-        logoutPending.current = true
         try {
           await api('oidc/logout', 'POST', {})
-          setError('')
-          setAllowed(false)
-        } finally { logoutPending.current = false }
+        } catch (err) {
+          if (!sessionEnded(err)) throw err
+        }
+        if (alive.current) { setError(''); expire() }
       }
-      if (allowed) return h(App, { ...props, expire, logout })
+      if (connection) return h(App, { ...props, key: connection, mode: 'saas', api, expire, logout })
       const tr = props.translate
-      return h('div', { className: 'rd-page' }, h('style', null, CSS),
+      return h('div', { className: 'rd-page' },
         h('div', { className: 'rd-empty' },
-          h('div', { className: 'rd-kicker' }, tr('nav')),
-          h('h2', null, tr(allowed === null ? 'loading' : 'signIn')),
-          allowed === false ? h('p', { className: 'rd-muted' }, tr('signInHint')) : null,
+          h('div', { className: 'rd-kicker' }, `${tr('nav')} · ${tr('modeSaas')}`),
+          h('h2', null, tr(access === 'checking' ? 'loadingAuth' : 'signIn')),
+          access === 'ready' ? h('p', { className: 'rd-muted' }, tr('signInHint')) : null,
+          access === 'unsupported' ? h('p', { role: 'alert' }, tr('cloudUnsupported')) : null,
           error ? h('p', { role: 'alert' }, tr(error)) : null,
-          allowed === false ? h('button', { className: 'rd-button primary', type: 'button', disabled: busy || error === 'dshSignInRequired', onClick: () => { void login() } }, tr('signIn')) : null))
+          access === 'ready' ? h('button', { className: 'rd-button primary', type: 'button', disabled: busy, onClick: () => { void login() } }, tr('signIn')) : null,
+          access === 'error' ? h('button', { className: 'rd-button', type: 'button', onClick: () => {
+            setError(''); setAccess('checking'); setStatusRetry(n => n + 1)
+          } }, tr('retry')) : null))
     }
 
-    function App(props: AppProps & { expire: () => void, logout: () => Promise<void> }) {
-      const { locale, translate, openSession, expire } = props
+    function App(props: AppProps & { mode: Mode, api: typeof localApi, expire?: () => void, logout?: () => Promise<void> }) {
+      const { locale, translate, openSession, mode, api, expire, logout } = props
+      const isLocal = mode === 'local'
       const [revision, setRevision] = React.useState(0)
       const [snapshot, setSnapshot] = React.useState<Snapshot | null>(null)
       const [error, setError] = React.useState('')
@@ -746,6 +818,8 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       const viewRef = React.useRef(view)
       const zoomDrag = React.useRef<{ zoom: number, panX: number, panY: number, cx: number, cy: number } | null>(null)
       const saveTimer = React.useRef(0)
+      const pointerCleanup = React.useRef<(() => void) | null>(null)
+      const refreshing = React.useRef(false)
       if (!zoomDrag.current) viewRef.current = view
       React.useEffect(() => locale.subscribe(() => setRevision((value) => value + 1)), [locale])
       const tr = (key: string, vars?: Record<string, string | number>) => text(translate, key, vars)
@@ -757,7 +831,13 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       const projectId = active?.project?.id
       const hidden = snapshot?.settings.overviewHidden === true
 
+      const showApiError = React.useCallback((err: unknown) => {
+        if (expire && sessionEnded(err)) { expire(); return }
+        setError(err instanceof Error ? err.message : String(err))
+      }, [expire])
       const refresh = React.useCallback(async () => {
+        if (refreshing.current) return
+        refreshing.current = true
         const seen = epoch.current
         try {
           const value = await api('state', 'GET')
@@ -765,14 +845,17 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           setSnapshot(value)
           setPulse((value) => value + 1)
         } catch (err) {
-          if (seen !== epoch.current) return
-          if (err instanceof Error && ['rendu-login', 'rendu-dsh-auth', 'unauthorized'].includes(err.message)) expire()
-          else setError(err instanceof Error ? err.message : String(err))
+          if (seen === epoch.current) showApiError(err)
         } finally {
+          refreshing.current = false
           if (seen === epoch.current) setBooting(false)
         }
-      }, [expire])
-      React.useEffect(() => () => window.clearTimeout(saveTimer.current), [])
+      }, [api, showApiError])
+      React.useEffect(() => () => {
+        window.clearTimeout(saveTimer.current)
+        pointerCleanup.current?.()
+        epoch.current += 1
+      }, [])
       const agentLive = nodes.some((node) => node.sessions.some((link) => link.running))
       const idleSeconds = snapshot?.settings.idleRefreshSeconds ?? 30
       const runningSeconds = snapshot?.settings.runningRefreshSeconds ?? 10
@@ -809,7 +892,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           if (value.result?.warning) setNotice(value.result.warning)
           return value
         } catch (err) {
-          setError(err instanceof Error ? err.message : String(err))
+          showApiError(err)
           throw err
         } finally {
           setBusy(false)
@@ -822,11 +905,25 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           if (!id) return
           void api('command', 'POST', { action: 'update_project', projectId: id, view: viewRef.current })
             .then((value) => { epoch.current += 1; if (value.snapshot) setSnapshot(value.snapshot) })
-            .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+            .catch(showApiError)
         }, 450)
       }
       function positioned(node: NodeView) {
         return draft && draft.id === node.id ? { ...node, x: draft.x, y: draft.y } : node
+      }
+      function trackPointer(move: (event: PointerEvent) => void, done: (event: PointerEvent) => void) {
+        pointerCleanup.current?.()
+        function stop() {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+          window.removeEventListener('pointercancel', up)
+          pointerCleanup.current = null
+        }
+        function up(event: PointerEvent) { stop(); done(event) }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+        window.addEventListener('pointercancel', up)
+        pointerCleanup.current = stop
       }
       function startDrag(node: NodeView, event: PointerEvent) {
         const origin = { x: event.clientX, y: event.clientY, nx: node.x, ny: node.y, moved: false }
@@ -838,20 +935,17 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           setDraft({ id: node.id, x: origin.nx + dx, y: origin.ny + dy })
         }
         function up(e: PointerEvent) {
-          window.removeEventListener('pointermove', move)
-          window.removeEventListener('pointerup', up)
           setDraft(null)
-          if (!origin.moved) return
+          if (e.type !== 'pointerup' || !origin.moved) return
           void api('command', 'POST', {
             action: 'move_node',
             nodeId: node.id,
             x: origin.nx + (e.clientX - origin.x) / viewRef.current.zoom,
             y: origin.ny + (e.clientY - origin.y) / viewRef.current.zoom,
           }).then((value) => { epoch.current += 1; if (value.snapshot) setSnapshot(value.snapshot) })
-            .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+            .catch(showApiError)
         }
-        window.addEventListener('pointermove', move)
-        window.addEventListener('pointerup', up)
+        trackPointer(move, up)
       }
       function startPan(event: PointerEvent) {
         if (event.button !== 0 || (event.target as HTMLElement).closest('[data-node]')) return
@@ -861,14 +955,10 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         function move(e: PointerEvent) {
           setView((current) => ({ ...current, panX: origin.panX + e.clientX - origin.x, panY: origin.panY + e.clientY - origin.y }))
         }
-        function up() {
-          window.removeEventListener('pointermove', move)
-          window.removeEventListener('pointerup', up)
+        trackPointer(move, (e) => {
           setPanning(false)
-          scheduleSaveView()
-        }
-        window.addEventListener('pointermove', move)
-        window.addEventListener('pointerup', up)
+          if (e.type === 'pointerup') scheduleSaveView()
+        })
       }
       React.useEffect(() => {
         const node = viewportRef.current
@@ -931,8 +1021,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       function beginZoomDrag() {
         if (zoomDrag.current) return
         zoomDrag.current = { ...viewRef.current, ...viewportCenter() }
-        window.addEventListener('pointerup', endZoomDrag)
-        window.addEventListener('pointercancel', endZoomDrag)
+        trackPointer(() => {}, endZoomDrag)
       }
       function zoomFromBase(percent: number) {
         if (!zoomDrag.current) beginZoomDrag()
@@ -948,12 +1037,11 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         viewRef.current = next
         setView(next)
       }
-      function endZoomDrag() {
-        window.removeEventListener('pointerup', endZoomDrag)
-        window.removeEventListener('pointercancel', endZoomDrag)
+      function endZoomDrag(event: PointerEvent) {
         if (!zoomDrag.current) return
+        pointerCleanup.current?.()
         zoomDrag.current = null
-        scheduleSaveView()
+        if (event.type !== 'pointercancel') scheduleSaveView()
       }
       function zoomBy(factor: number) {
         const current = viewRef.current
@@ -1034,12 +1122,11 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       const byId = new Map(nodes.map((node) => [node.id, positioned(node)]))
 
       return h('div', { className: 'rd-page', ref: pageRef, 'data-style': activeStyle },
-        h('style', null, CSS),
         h('header', { className: 'rd-header', title: tr('headerGesture') },
           h('span', { className: 'rd-mark', 'aria-hidden': 'true' }, h(PanelIcon, { size: 22 })),
           h('div', { className: 'rd-row', style: { flexDirection: 'column', alignItems: 'flex-start', gap: 0 } },
             h('div', { className: 'rd-title' }, tr('nav')),
-            h('div', { className: 'rd-subtitle' }, tr('subtitle'))),
+            h('div', { className: 'rd-subtitle' }, tr(isLocal ? 'subtitle' : 'cloudScope'))),
           h('div', { className: 'rd-grow' }),
           snapshot?.projects.length ? h('select', {
             className: 'rd-select',
@@ -1049,10 +1136,10 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
           }, snapshot.projects.map((project) => h('option', { key: project.id, value: project.id }, `${project.title} · ${project.progressLabel}`))) : null,
           h('button', { className: 'rd-button', type: 'button', onClick: () => setDialog({ type: 'project' }) }, tr('newProject')),
           h('button', { className: 'rd-button', type: 'button', onClick: () => setPage('manage') }, tr('viewMore')),
-          h('button', { className: 'rd-button', type: 'button', disabled: busy, onClick: () => {
+          logout ? h('button', { className: 'rd-button', type: 'button', disabled: busy, onClick: () => {
             setBusy(true)
-            void props.logout().catch(() => { setError(tr('signInFailed')); setBusy(false) })
-          } }, tr('signOut')),
+            void logout().catch((err: unknown) => { showApiError(err); setBusy(false) })
+          } }, tr('signOut')) : null,
           h('button', { className: 'rd-button rd-icon-button', type: 'button', 'aria-label': tr('settings'), title: tr('settings'), onClick: () => setDialog({ type: 'settings' }) }, h(GearIcon)),
           h('button', {
             className: 'rd-button rd-icon-button',
@@ -1136,7 +1223,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
                   h('button', { type: 'button', onClick: () => { void runLayout('down') } }, tr('layoutDown')),
                   h('button', { type: 'button', onClick: () => { void runLayout('radial') } }, tr('layoutRadial'))) : null))),
           hidden ? null : h(Aside, {
-            tr, active, selected, recent, currentId: projectId || '', busy, openSession, pulse,
+            tr, active, selected, recent, currentId: projectId || '', busy, openSession, pulse, isLocal,
             onSelectProject: (id: string) => { void command('select_project', { projectId: id }).catch(() => {}) },
             onManage: () => setPage('manage'),
             onSelect: (id: string) => { setSelectedId(id); setMenu(null) },
@@ -1150,7 +1237,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
             onSaveEvaluation: async (evaluation: string) => { await command('update_project', { projectId, evaluation }); setNotice(tr('saved')) },
           })) : null,
         menu ? h('div', { className: 'rd-menu-backdrop', onMouseDown: () => setMenu(null), onContextMenu: (event: MouseEvent) => { event.preventDefault(); setMenu(null) } },
-          h(ContextMenu, { tr, menu, node: nodes.find((node) => node.id === menu.nodeId), onAction: (action: string) => {
+          h(ContextMenu, { tr, menu, isLocal, node: nodes.find((node) => node.id === menu.nodeId), onAction: (action: string) => {
             const node = nodes.find((item) => item.id === menu.nodeId)
             setMenu(null)
             if (!node) return
@@ -1336,21 +1423,22 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
             h('p', { className: 'rd-muted' }, `${tr('ownStatus')} · ${tr(`status_${selected.status}`)} · ${tr('childRollup')} ${selected.rolled?.label || ''}`),
             h('div', null, tr('ancestors'), ' ', chain.map((node, index) => h('button', { key: node.id, className: 'rd-link', type: 'button', onClick: () => props.onSelect(node.id) }, `${index ? ' / ' : ''}${node.title}`))),
             children.map((node) => h('button', { key: node.id, className: 'rd-alert', type: 'button', onClick: () => props.onSelect(node.id) }, h('span', null, node.title), h('span', null, node.rolled?.label))),
-            h('div', { className: 'rd-kicker', style: { marginTop: 12 } }, tr('linkedSessions')),
-            selected.sessions.length === 0 ? h('p', { className: 'rd-muted' }, tr('noLinks')) : selected.sessions.map((link) => h('div', { key: link.id, className: 'rd-alert' },
-              h('span', null, link.label || link.sessionId.slice(0, 8)),
-              h('span', null,
-                h('button', { className: 'rd-link', type: 'button', onClick: () => openSession(link.sessionId) }, tr('openSession')),
-                ' ',
-                h('button', { className: 'rd-link', type: 'button', onClick: () => props.onUnlink(link.id) }, tr('unlink'))))),
-            h(OutputFold, { nodeId: selected.id, pulse: props.pulse, tr, onOpen: props.onOpenOutput }),
-            linkError(selected),
+            props.isLocal ? h('div', null,
+              h('div', { className: 'rd-kicker', style: { marginTop: 12 } }, tr('linkedSessions')),
+              selected.sessions.length === 0 ? h('p', { className: 'rd-muted' }, tr('noLinks')) : selected.sessions.map((link) => h('div', { key: link.id, className: 'rd-alert' },
+                h('span', null, link.label || link.sessionId.slice(0, 8)),
+                h('span', null,
+                  h('button', { className: 'rd-link', type: 'button', onClick: () => openSession(link.sessionId) }, tr('openSession')),
+                  ' ',
+                  h('button', { className: 'rd-link', type: 'button', onClick: () => props.onUnlink(link.id) }, tr('unlink'))))),
+              h(OutputFold, { nodeId: selected.id, pulse: props.pulse, tr, onOpen: props.onOpenOutput }),
+              linkError(selected)) : null,
             selected.status === 'confirm' ? h('p', { className: 'rd-muted' }, tr('confirmHint')) : null,
             h('div', { className: 'rd-actions' },
               selected.status === 'confirm' ? h('button', { className: 'rd-button primary', type: 'button', onClick: props.onConfirm }, tr('confirmDone')) : null,
               h('button', { className: 'rd-button', type: 'button', onClick: props.onEdit }, tr('edit')),
               h('button', { className: 'rd-button', type: 'button', onClick: () => props.onAdd(selected.id) }, tr('addChild')),
-              h('button', { className: 'rd-button primary', type: 'button', onClick: props.onAgent }, tr('assign')),
+              props.isLocal ? h('button', { className: 'rd-button primary', type: 'button', onClick: props.onAgent }, tr('assign')) : null,
               selected.parentId ? h('button', { className: 'rd-button danger', type: 'button', onClick: props.onDelete }, tr('delete')) : null)) : h('p', { className: 'rd-muted' }, tr('noSelection'))),
         h('div', { className: 'rd-section' },
           h('h2', null, tr('evaluation')),
@@ -1390,7 +1478,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         async function load() {
           setLoading(true)
           try {
-            const value = await api(`outputs?nodeId=${encodeURIComponent(props.nodeId)}`, 'GET') as { outputs?: OutputDoc[] }
+            const value = await localApi(`outputs?nodeId=${encodeURIComponent(props.nodeId)}`, 'GET') as { outputs?: OutputDoc[] }
             if (!stop) setDocs(value.outputs ?? [])
           } catch {
             if (!stop) setDocs([])
@@ -1457,14 +1545,14 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
             h('button', { className: 'rd-button', type: 'button', onClick: () => props.onRename(project.id, project.title) }, tr('rename')),
             h('button', { className: 'rd-button danger', type: 'button', onClick: () => props.onDelete(project.id) }, tr('delete')))))))
     }
-    function ContextMenu(props: { tr: Translate, menu: { x: number, y: number }, node?: NodeView, onAction: (action: string) => void }) {
+    function ContextMenu(props: { tr: Translate, menu: { x: number, y: number }, node?: NodeView, isLocal: boolean, onAction: (action: string) => void }) {
       const node = props.node
       if (!node) return null
       return h('div', { className: 'rd-menu', role: 'menu', style: { left: props.menu.x, top: props.menu.y }, onMouseDown: (event: MouseEvent) => event.stopPropagation() },
         h('button', { type: 'button', onClick: () => props.onAction('add') }, props.tr('addChild')),
         h('button', { type: 'button', onClick: () => props.onAction('edit') }, props.tr('edit')),
         h('button', { type: 'button', onClick: () => props.onAction('due') }, props.tr('dueField')),
-        h('button', { type: 'button', onClick: () => props.onAction('agent') }, props.tr('assign')),
+        props.isLocal ? h('button', { type: 'button', onClick: () => props.onAction('agent') }, props.tr('assign')) : null,
         h('div', { className: 'rd-menu-label' }, props.tr('statusField')),
         STATUSES.map((status) => h('button', { type: 'button', key: status, onClick: () => props.onAction(`status:${status}`) }, props.tr(`status_${status}`))),
         node.parentId ? h('button', { type: 'button', onClick: () => props.onAction('delete') }, props.tr('delete')) : h('div', { className: 'rd-menu-label' }, props.tr('deleteRoot')))
@@ -1652,7 +1740,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
         }, 'rendu: locale')
         const openSession = (sessionId: string) => ctx.uiWorkspace?.openSession(sessionId)
         ctx.slots.inject('main', () => {
-          const dispose = ctx.slots.register({ name: 'main', key: PANEL }, () => h(AccessPanel, { locale: ctx.locale, translate, openSession }))
+          const dispose = ctx.slots.register({ name: 'main', key: PANEL }, () => h(ModePanel, { locale: ctx.locale, translate, openSession }))
           const match = /^#rendu-oidc=(ok|role|failed|busy)$/.exec(window.location.hash)
           if (match) {
             loginResult = match[1] || ''
@@ -1710,6 +1798,7 @@ interface AsideProps {
   currentId: string
   busy: boolean
   pulse: number
+  isLocal: boolean
   openSession: (sessionId: string) => void
   onSelectProject: (id: string) => void
   onManage: () => void

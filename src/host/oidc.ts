@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import * as oauth from 'oauth4webapi'
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose'
+import { verifyCloudIdentity } from './cloud.js'
 
 export const ROUTE_PREFIX = '/api/rendu'
 export const CALLBACK_PATH = `${ROUTE_PREFIX}/oidc/callback`
@@ -59,6 +60,7 @@ export function makeProvider(fetchRequest = boundedFetch) {
   })
   return async function exchange(attempt: Attempt, callback: URLSearchParams, signal: AbortSignal) {
     const params = oauth.validateAuthResponse(as, client, callback, attempt.state)
+    const tokenRequestedAt = Date.now()
     const response = await oauth.authorizationCodeGrantRequest(as, client, oauth.None(), params,
       `${attempt.origin}${CALLBACK_PATH}`, attempt.verifier, { signal, [oauth.customFetch]: fetchRequest })
     const tokens = await oauth.processAuthorizationCodeResponse(as, client, response, {
@@ -82,7 +84,10 @@ export function makeProvider(fetchRequest = boundedFetch) {
     if (!Array.isArray(payload.roles) || !payload.roles.every(role => typeof role === 'string') || !payload.roles.includes(ROLE)) {
       return { kind: 'role' } as const
     }
-    return { kind: 'ok', expiresAt: payload.exp * 1000 } as const
+    if (tokens.token_type !== 'bearer' || !tokens.access_token || tokens.access_token.length > 16384 ||
+        typeof tokens.expires_in !== 'number' || tokens.expires_in <= 0) throw new Error('invalid access token')
+    return { kind: 'ok', subject: payload.sub, accessToken: tokens.access_token,
+      expiresAt: Math.min(payload.exp * 1000, tokenRequestedAt + tokens.expires_in * 1000) } as const
   }
 }
 
@@ -94,7 +99,8 @@ interface Attempt extends Binding {
   claimed: boolean
 }
 interface Binding { origin: string, dsh: string | undefined }
-interface Grant extends Binding { expiresAt: number }
+interface Grant extends Binding { expiresAt: number, accessToken: string, connection: string }
+type RouteAccess = { mode: 'local' } | { mode: 'saas', accessToken: string }
 interface Connection {
   readonly browserPeer: object
   admit(request: IncomingMessage): { peer: object } | { rejection: number }
@@ -116,15 +122,25 @@ function setCookie(origin: string, kind: 'session' | 'attempt', value: string, a
 }
 
 function requestOrigin(req: IncomingMessage, listener: string) {
-  if (listener !== LOOPBACK_ORIGIN || req.socket.localAddress !== '127.0.0.1' || req.socket.localPort !== 19003) return undefined
   if (req.headersDistinct?.host?.length !== 1 || req.headersDistinct.origin && req.headersDistinct.origin.length !== 1) return undefined
-  const proxy = req.socket.remoteAddress === '127.0.0.2'
+  const bound = new URL(listener)
+  const secure = bound.protocol === 'https:'
   const host = req.headers.host
-  if (proxy && (host === new URL(PUBLIC_ORIGIN).host || host === new URL(listener).host) &&
-      req.headers['x-dsh-rendu-host'] === new URL(PUBLIC_ORIGIN).host && req.headers['x-forwarded-proto'] === 'https') return PUBLIC_ORIGIN
-  if (!proxy && req.socket.remoteAddress === '127.0.0.1' && host === new URL(listener).host &&
-      !Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-') ||
-        name === 'x-dsh-rendu-host' || name === 'x-dsh-rendu-origin')) return listener
+  if (req.socket.localPort !== Number(bound.port || (secure ? 443 : 80))) return undefined
+  if (req.socket.remoteAddress === '127.0.0.2') {
+    const publicHost = new URL(PUBLIC_ORIGIN).host
+    if (listener === LOOPBACK_ORIGIN && req.socket.localAddress === '127.0.0.1' &&
+        (host === publicHost || host === bound.host) && req.headers['x-dsh-rendu-host'] === publicHost &&
+        req.headers['x-forwarded-proto'] === 'https') return PUBLIC_ORIGIN
+    return undefined
+  }
+  if (!['127.0.0.1', '::1'].includes(req.socket.localAddress || '') ||
+      !['127.0.0.1', '::1'].includes(req.socket.remoteAddress || '') ||
+      !['127.0.0.1', '[::1]', 'localhost'].includes(bound.hostname) ||
+      Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-') ||
+        name === 'x-dsh-rendu-host' || name === 'x-dsh-rendu-origin')) return undefined
+  if (host === bound.host) return bound.origin
+  if (host === `localhost${bound.port ? `:${bound.port}` : ''}`) return `${bound.protocol}//${host}`
   return undefined
 }
 
@@ -149,38 +165,40 @@ async function remoteAdmin(listener: string, session: string, signal: AbortSigna
 }
 
 export function makeRenduAccess(listener: string, connection: Connection, {
-  exchange = makeProvider(), checkAdmin = remoteAdmin, now = Date.now,
+  exchange = makeProvider(), checkAdmin = remoteAdmin, verifyIdentity = verifyCloudIdentity, now = Date.now,
 } = {}) {
   const attempts = new Map<string, Attempt>()
   const grants = new Map<string, Grant>()
-  const delegated = new Map<string, string>()
   const shutdown = new AbortController()
   let callbacks = 0
-  let apiRequests = 0
+  const apiRequests = { local: 0, saas: 0 }
   const current = (key: string | undefined) => key && (grants.get(key)?.expiresAt ?? 0) > now() ? grants.get(key) : undefined
   function prune() {
     const time = now()
     for (const [key, value] of attempts) if (value.expiresAt <= time) attempts.delete(key)
     for (const [key, value] of grants) if (value.expiresAt <= time) grants.delete(key)
-    for (const [key, grant] of delegated) if (!grants.has(grant)) delegated.delete(key)
   }
   const same = (value: Binding | undefined, binding: Binding) => value?.origin === binding.origin && value?.dsh === binding.dsh
 
-  async function handle(req: IncomingMessage, res: ServerResponse, action: string, next: (grant: string) => Promise<void>) {
+  async function handle(req: IncomingMessage, res: ServerResponse, action: string, next: (access: RouteAccess) => Promise<void>) {
     const origin = requestOrigin(req, listener)
     if (!origin) return sendJson(res, 403, { error: 'rendu-origin' })
+    const saasAvailable = origin === PUBLIC_ORIGIN || origin === LOOPBACK_ORIGIN
     const dsh = readCookie(req, 'dsh_session', DSH_COOKIE)
     const binding = { origin, dsh: dsh && digest(dsh) }
     if (origin === PUBLIC_ORIGIN && !dsh) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
     const attemptKey = readCookie(req, cookie(origin, 'attempt'))
     const sessionKey = readCookie(req, cookie(origin, 'session'))
-    const session = () => same(current(sessionKey), binding)
+    const session = () => {
+      const grant = current(sessionKey)
+      return same(grant, binding) ? grant : undefined
+    }
     const cancel = () => {
       if (attemptKey && same(attempts.get(attemptKey), binding)) attempts.delete(attemptKey)
     }
     if (action === 'oidc/callback') {
       const raw = req.url ?? ''
-      if (req.method !== 'GET' || !raw.startsWith(`${CALLBACK_PATH}?`) || raw.length > 8192) {
+      if (!saasAvailable || req.method !== 'GET' || !raw.startsWith(`${CALLBACK_PATH}?`) || raw.length > 8192) {
         return sendJson(res, 400, { error: 'rendu-callback' })
       }
       const attempt = attemptKey && attempts.get(attemptKey)
@@ -196,6 +214,7 @@ export function makeRenduAccess(listener: string, connection: Connection, {
         if (dsh && !await checkAdmin(listener, dsh, signal)) return back('failed')
         const result = await exchange(attempt, params, signal)
         if (result.kind === 'role') return back('role')
+        if (await verifyIdentity(result.accessToken, signal) !== result.subject) return back('failed')
         const expiresAt = Math.min(result.expiresAt, now() + SESSION_MS)
         if (dsh && !await checkAdmin(listener, dsh, signal)) return back('failed')
         if (signal.aborted || res.destroyed || attempts.get(attemptKey!) !== attempt || attempt.expiresAt <= now()) return back('failed')
@@ -206,7 +225,7 @@ export function makeRenduAccess(listener: string, connection: Connection, {
         if (!previous && grants.size >= 128) return back('busy')
         if (previous) grants.delete(previous)
         const key = random()
-        grants.set(key, { ...binding, expiresAt })
+        grants.set(key, { ...binding, expiresAt, accessToken: result.accessToken, connection: random() })
         send(res, 303, { Location: '/#rendu-oidc=ok', 'Set-Cookie': [setCookie(origin, 'session', key, age), setCookie(origin, 'attempt', '', 0)] })
       } catch { back('failed') } finally {
         attempts.delete(attemptKey!)
@@ -221,13 +240,21 @@ export function makeRenduAccess(listener: string, connection: Connection, {
     if (req.headers['x-dsh-rendu-request'] !== '1' || (req.method === 'POST' ? original !== origin : original !== undefined && original !== '' && original !== origin)) {
       return sendJson(res, 403, { error: 'rendu-origin' })
     }
-    if (action === 'oidc/status' && req.method === 'GET') return sendJson(res, 200, { authenticated: session() })
-    if (action === 'oidc/logout' && req.method === 'POST') {
+    const mode = req.headers['x-dsh-rendu-mode']
+    if (mode !== 'local' && mode !== 'saas') return sendJson(res, 400, { error: 'rendu-mode' })
+    const grant = mode === 'saas' ? session() : undefined
+    const matched = grant && req.headers['x-dsh-rendu-connection'] === grant.connection ? grant : undefined
+    if (action === 'oidc/status' && req.method === 'GET') {
+      return sendJson(res, 200, { authenticated: !!grant, saasAvailable, ...(grant ? { connection: grant.connection } : {}) })
+    }
+    if (action === 'oidc/logout' && req.method === 'POST' && mode === 'saas') {
+      if (!sessionKey || !matched) return sendJson(res, 401, { error: 'rendu-login' })
       cancel()
-      if (sessionKey && session()) grants.delete(sessionKey)
+      grants.delete(sessionKey)
       return send(res, 204, { 'Set-Cookie': [setCookie(origin, 'session', '', 0), setCookie(origin, 'attempt', '', 0)] })
     }
-    if (action === 'oidc/start' && req.method === 'POST') {
+    if (action === 'oidc/start' && req.method === 'POST' && mode === 'saas') {
+      if (!saasAvailable) return sendJson(res, 400, { error: 'rendu-origin' })
       prune()
       cancel()
       if (attempts.size >= 64) return sendJson(res, 429, { error: 'rendu-busy' })
@@ -241,22 +268,15 @@ export function makeRenduAccess(listener: string, connection: Connection, {
         scope: 'openid', state, nonce, code_challenge_method: 'S256', code_challenge: digest(verifier), prompt: 'login' }).toString()
       return send(res, 200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': setCookie(origin, 'attempt', key, ATTEMPT_MS / 1000) }, JSON.stringify({ url: url.href }))
     }
-    if (!sessionKey || !session()) return sendJson(res, 401, { error: 'rendu-login' })
-    if (apiRequests >= 16) return sendJson(res, 429, { error: 'rendu-busy' })
-    apiRequests += 1
-    try { await next(sessionKey) } finally { apiRequests -= 1 }
+    if (action.startsWith('oidc/')) return sendJson(res, 404, { error: 'not found' })
+    if (mode === 'saas' && !matched) return sendJson(res, 401, { error: 'rendu-login' })
+    if (apiRequests[mode] >= 16) return sendJson(res, 429, { error: 'rendu-busy' })
+    apiRequests[mode] += 1
+    try { await next(matched ? { mode: 'saas', accessToken: matched.accessToken } : { mode: 'local' }) }
+    finally { apiRequests[mode] -= 1 }
   }
   return {
     handle,
-    assertDelegated(id: string | undefined) {
-      if (!id || !current(delegated.get(id))) throw new Error(`请先用具备 ${ROLE} 角色的账号登录任督二脉，并从节点派发给此会话。`)
-    },
-    delegate(id: string, grant: string) {
-      if (!current(grant)) throw new Error('任督登录已过期，请重新登录。')
-      prune()
-      if (delegated.size >= 512 && !delegated.has(id)) throw new Error('任督授权会话过多，请稍后重试。')
-      delegated.set(id, grant)
-    },
-    dispose() { shutdown.abort(); attempts.clear(); grants.clear(); delegated.clear() },
+    dispose() { shutdown.abort(); attempts.clear(); grants.clear() },
   }
 }

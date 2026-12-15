@@ -1,6 +1,6 @@
 /**
  * Rendu host half. The page and the agent tool call the same operations.
- * Graph state lives in SQLite, not in the browser.
+ * Graph state lives in local SQLite or in the signed-in user's cloud account.
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -11,10 +11,10 @@ import { brief, emptyState, normalizeState, reduce, snapshot, type AtlasState } 
 import { associateProduced, importSessionHistory, producedFromText, producedFromToolCall, readStoredOutput, rememberOutput, storedOutputs, type FoundOutput } from './outputs.js'
 import { RenduStore } from './store.js'
 import { makeRenduAccess, ROUTE_PREFIX, sendJson } from './oidc.js'
+import { cloud, CloudError } from './cloud.js'
 
 export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController', 'llm']
 export { ROUTE_PREFIX }
-type Access = ReturnType<typeof makeRenduAccess>
 
 const PROMPT = [
   'Rendu (`rendu`) stores a hierarchical vision. Each project has one root vision.',
@@ -38,10 +38,12 @@ export function apply(ctx: RenduContext): void {
         }
         const action = url.pathname.slice(ROUTE_PREFIX.length + 1)
         if (req.method === 'GET' && action.startsWith('asset/')) return sendFigure(res, action.slice('asset/'.length))
-        await access.handle(req, res, action, grant => handle(ctx, service, req, res, url, action, id => access.delegate(id, grant)))
+        await access.handle(req, res, action, source => source.mode === 'saas'
+          ? handleCloud(req, res, action, source.accessToken)
+          : handle(ctx, service, req, res, url, action))
       },
     })
-    const disposeTool = ctx.tools.register(toolDefinition(service, access))
+    const disposeTool = ctx.tools.register(toolDefinition(service))
     const disposeEvents = ctx.on('session/event', (session, event) => noteSessionEvent(service, session, event))
     void backfillUnwatched(service, () => disposed)
     const disposePrompt = ctx.systemPrompt.section({
@@ -270,7 +272,7 @@ class RenduService {
   }
 }
 
-function toolDefinition(service: RenduService, access: Access) {
+function toolDefinition(service: RenduService) {
   return {
     name: 'rendu',
     description: '读取或更新任督二脉愿景图。执行、拆分或判断节点前，先用 action=brief 看核心宗旨、上级链路、兄弟分支和已关联会话。进度由你判断，用 update_node 写入；到 100 会变成完成待确认，不要直接标完成。用 link_session 关联已有会话。不能删除主节点。',
@@ -321,8 +323,7 @@ function toolDefinition(service: RenduService, access: Access) {
       const action = args && typeof args === 'object' ? (args as { action?: unknown }).action : ''
       return action === 'list' || action === 'brief'
     },
-    async execute(args: unknown, exec?: { agent?: { id?: string } }) {
-      access.assertDelegated(exec?.agent?.id)
+    async execute(args: unknown) {
       return runTool(service, args && typeof args === 'object' ? args as Record<string, unknown> : {})
     },
   }
@@ -371,8 +372,25 @@ async function runTool(service: RenduService, args: Record<string, unknown>) {
   return { ok: true, text, result: saved.result }
 }
 
+async function handleCloud(req: IncomingMessage, res: ServerResponse, action: string, token: string) {
+  try {
+    if (req.method === 'GET' && (action === '' || action === 'state')) return sendJson(res, 200, await cloud.snapshot(token))
+    if (req.method === 'POST' && action === 'command') return sendJson(res, 200, await cloud.mutate(token, await readCommand(req)))
+    return sendJson(res, 404, { error: '此功能只在任督本地模式可用。' })
+  } catch (error) {
+    return sendJson(res, error instanceof CloudError ? error.status : 400, { error: error instanceof Error ? error.message : '请求失败' })
+  }
+}
+
+async function readCommand(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (req.headers['content-type']?.split(';', 1)[0]?.trim() !== 'application/json') throw new CloudError(415, '请求格式不正确')
+  const command = asRecord(await readJson(req))
+  if (!command) throw new Error('请求格式不正确')
+  return command
+}
+
 async function handle(ctx: RenduContext, service: RenduService, req: IncomingMessage, res: ServerResponse,
-  url: URL, action: string, delegate: (id: string) => void) {
+  url: URL, action: string) {
   const method = req.method
   try {
     if (method === 'GET' && (action === '' || action === 'state')) return sendJson(res, 200, await service.snapshot())
@@ -391,13 +409,8 @@ async function handle(ctx: RenduContext, service: RenduService, req: IncomingMes
       return sendJson(res, 200, await readStoredOutput(doc))
     }
     if (method === 'POST' && action === 'command') {
-      if (req.headers['content-type']?.split(';', 1)[0]?.trim() !== 'application/json') {
-        return sendJson(res, 415, { error: '请求格式不正确' })
-      }
-      const body = await readJson(req)
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求格式不正确')
-      const command = body as Record<string, unknown>
-      if (command.action === 'dispatch') return sendJson(res, 200, await dispatchNode(ctx, service, command, delegate))
+      const command = await readCommand(req)
+      if (command.action === 'dispatch') return sendJson(res, 200, await dispatchNode(ctx, service, command))
       if (command.action === 'import_legacy') return sendJson(res, 200, await service.importLegacy(command.state))
       const saved = await service.mutate(command)
       if (command.action === 'link_session') {
@@ -409,11 +422,11 @@ async function handle(ctx: RenduContext, service: RenduService, req: IncomingMes
     return sendJson(res, 404, { error: `未知接口：${action || method}` })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    return sendJson(res, message.includes('存储') ? 503 : 400, { error: message })
+    return sendJson(res, error instanceof CloudError ? error.status : message.includes('存储') ? 503 : 400, { error: message })
   }
 }
 
-async function dispatchNode(ctx: RenduContext, service: RenduService, body: Record<string, unknown>, delegate: (id: string) => void) {
+async function dispatchNode(ctx: RenduContext, service: RenduService, body: Record<string, unknown>) {
   const nodeId = String(body.nodeId ?? '')
   const text = await service.textBrief(nodeId)
   const view = await service.snapshot()
@@ -450,7 +463,6 @@ async function dispatchNode(ctx: RenduContext, service: RenduService, body: Reco
     '',
     text,
   ].join('\n')
-  delegate(sessionId)
   try {
     await ctx.sessionController.prompt({
       requestId: randomUUID(),

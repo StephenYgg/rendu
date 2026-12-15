@@ -4,6 +4,7 @@ import test from 'node:test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { CALLBACK_PATH, makeProvider, makeRenduAccess } from '../lib/oidc.js'
 import { modelCatalog } from '../lib/rendu.js'
+import { createCloud } from '../lib/cloud.js'
 
 const local = 'http://127.0.0.1:19003'
 const publicOrigin = 'https://dsh.stephenyang.site'
@@ -12,16 +13,20 @@ const dsh = `dsh_session=v1.test.${'x'.repeat(43)}`
 const peer = {}
 const connection = { browserPeer: peer, admit: req => req.admitted ? { peer } : { rejection: 401 } }
 const checkAdmin = async (_listener, value) => value === dsh.slice('dsh_session='.length)
-function req(action, { method = 'GET', origin = local, cookies, admitted = true, query = '' } = {}) {
+const verifyIdentity = async () => 'fixture-user'
+const grantResult = expiresAt => ({ kind: 'ok', expiresAt, accessToken: 'test', subject: 'fixture-user' })
+function req(action, { method = 'GET', origin = local, cookies, admitted = true, mode = 'saas', generation, query = '' } = {}) {
   const proxied = origin === publicOrigin
+  const listener = new URL(proxied ? local : origin)
   return {
     method, url: `/api/rendu/${action}${query}`, admitted,
-    headersDistinct: { host: ['127.0.0.1:19003'] },
-    headers: { host: '127.0.0.1:19003', cookie: cookies, 'x-dsh-rendu-request': '1',
+    headersDistinct: { host: [listener.host] },
+    headers: { host: listener.host, cookie: cookies, 'x-dsh-rendu-request': '1',
+      ...(mode && { 'x-dsh-rendu-mode': mode }), ...(generation && { 'x-dsh-rendu-connection': generation }),
       ...(proxied && { 'x-dsh-rendu-host': 'dsh.stephenyang.site', 'x-forwarded-proto': 'https',
         'x-dsh-rendu-origin': method === 'POST' ? origin : undefined }),
       ...(method === 'POST' && { origin: proxied ? 'https://127.0.0.1:19003' : origin }) },
-    socket: { localAddress: '127.0.0.1', remoteAddress: proxied ? '127.0.0.2' : '127.0.0.1', localPort: 19003 },
+    socket: { localAddress: '127.0.0.1', remoteAddress: proxied ? '127.0.0.2' : '127.0.0.1', localPort: Number(listener.port || 80) },
   }
 }
 async function invoke(access, action, request = req(action), next = key => key) {
@@ -46,7 +51,9 @@ async function start(access, origin = local) {
   assert.equal(url.searchParams.get('redirect_uri'), `${origin}${CALLBACK_PATH}`)
   const state = url.searchParams.get('state')
   const cookies = [cookie(response), binding].filter(Boolean).join('; ')
-  return { url, callback: req('oidc/callback', { origin, cookies, admitted: false, query: `?iss=${encodeURIComponent(issuer)}&state=${state}&code=test` }) }
+  const callback = req('oidc/callback', { origin, cookies, admitted: false, mode: null, query: `?iss=${encodeURIComponent(issuer)}&state=${state}&code=test` })
+  delete callback.headers['x-dsh-rendu-request']
+  return { url, callback }
 }
 
 test('Host denies unauthenticated, untrusted, and cross-origin operations', async () => {
@@ -64,7 +71,21 @@ test('Host denies unauthenticated, untrusted, and cross-origin operations', asyn
   const cross = req('oidc/start', { method: 'POST' })
   cross.headers.origin = 'https://example.invalid'
   assert.equal((await invoke(access, 'oidc/start', cross)).status, 403)
-  assert.throws(() => access.assertDelegated('untrusted-agent'))
+  assert.equal((await invoke(access, 'state', req('state', { mode: null }))).status, 400)
+  assert.deepEqual((await invoke(access, 'state', req('state', { mode: 'local' }))).next, { mode: 'local' })
+  assert.equal((await invoke(access, 'state', req('state', { mode: 'local', admitted: false }))).status, 403)
+  access.dispose()
+})
+
+test('local access works on other loopback ports without an OAuth callback', async () => {
+  const listener = 'http://127.0.0.1:18123'
+  const access = makeRenduAccess(listener, connection)
+  for (const origin of [listener, 'http://localhost:18123']) {
+    assert.deepEqual((await invoke(access, 'state', req('state', { origin, mode: 'local' }))).next, { mode: 'local' })
+    const status = await invoke(access, 'oidc/status', req('oidc/status', { origin }))
+    assert.deepEqual(JSON.parse(status.body), { authenticated: false, saasAvailable: false })
+    assert.equal((await invoke(access, 'oidc/start', req('oidc/start', { origin, method: 'POST' }))).status, 400)
+  }
   access.dispose()
 })
 
@@ -96,8 +117,11 @@ test('actual code exchange validates S256, signature, nonce, audience and exact 
     }
     return Response.json({ access_token: 'test', token_type: 'Bearer', expires_in: 120, id_token: token })
   })
-  const access = makeRenduAccess(local, connection, { exchange: provider, checkAdmin })
-  for (const [variant, expected] of [['ok', 'ok'], ['role', 'role'], ['malformed', 'role'], ['nonce', 'failed'], ['aud', 'failed'], ['signature', 'failed']]) {
+  const access = makeRenduAccess(local, connection, { exchange: provider, checkAdmin, verifyIdentity: async (token) => {
+    assert.equal(token, 'test')
+    return mode === 'subject' ? 'another-user' : 'fixture-user'
+  } })
+  for (const [variant, expected] of [['ok', 'ok'], ['role', 'role'], ['malformed', 'role'], ['nonce', 'failed'], ['aud', 'failed'], ['signature', 'failed'], ['subject', 'failed']]) {
     mode = variant
     const { url, callback } = await start(access)
     pending = url.searchParams
@@ -106,19 +130,19 @@ test('actual code exchange validates S256, signature, nonce, audience and exact 
     if (variant === 'ok') assert.match(cookie(response), /^dsh_rendu_session=/)
     else assert.equal(cookie(response), undefined)
   }
-  assert.equal(exchangeCalls, 6)
+  assert.equal(exchangeCalls, 7)
   assert.equal(keyCalls, 1)
   access.dispose()
 })
 
-test('DSH cookie binding, single-spend callback, and logout revoke delegation', async () => {
+test('DSH cookie binding, single-spend callback, account generation and logout', async () => {
   let calls = 0
   let release
   const latch = new Promise(resolve => { release = resolve })
-  const access = makeRenduAccess(local, connection, { checkAdmin, exchange: async () => {
+  const access = makeRenduAccess(local, connection, { checkAdmin, verifyIdentity, exchange: async () => {
     calls += 1
     await latch
-    return { kind: 'ok', expiresAt: Date.now() + 30_000 }
+    return grantResult(Date.now() + 30_000)
   } })
   const { callback } = await start(access, publicOrigin)
   const different = { ...callback, headers: { ...callback.headers, cookie: callback.headers.cookie.replace('v1.test.', 'v1.other.') } }
@@ -132,23 +156,32 @@ test('DSH cookie binding, single-spend callback, and logout revoke delegation', 
   assert.equal(response.headers.Location, '/#rendu-oidc=ok')
   assert.match(response.headers['Set-Cookie'][0], /__Host-dsh_rendu_session=.*HttpOnly.*Secure/)
   const cookies = `${cookie(response)}; ${dsh}`
-  const request = (action, method) => req(action, { origin: publicOrigin, cookies, method })
-  const admitted = await invoke(access, 'state', request('state'))
-  assert(admitted.next)
-  access.delegate('assigned-agent', admitted.next)
-  access.assertDelegated('assigned-agent')
-  assert.equal((await invoke(access, 'oidc/logout', request('oidc/logout', 'POST'))).status, 204)
+  const request = (action, method, generation) => req(action, { origin: publicOrigin, cookies, method, generation })
+  const status = JSON.parse((await invoke(access, 'oidc/status', request('oidc/status'))).body)
+  assert.equal(status.authenticated, true)
+  assert.equal(status.saasAvailable, true)
+  assert.match(status.connection, /^[A-Za-z0-9_-]{43}$/)
+  assert(!cookies.includes(status.connection))
+  assert(!Object.hasOwn(status, 'accessToken'))
   assert.equal((await invoke(access, 'state', request('state'))).status, 401)
-  assert.throws(() => access.assertDelegated('assigned-agent'))
+  assert.equal((await invoke(access, 'oidc/logout', request('oidc/logout', 'POST', 'stale'))).status, 401)
+  assert.equal((await invoke(access, 'state', request('state', 'GET', 'stale'))).status, 401)
+  const admitted = await invoke(access, 'state', request('state', 'GET', status.connection))
+  assert.deepEqual(admitted.next, { mode: 'saas', accessToken: 'test' })
+  assert.deepEqual((await invoke(access, 'state', req('state', { origin: publicOrigin, cookies, mode: 'local', generation: status.connection }))).next, { mode: 'local' })
+  assert.equal((await invoke(access, 'oidc/logout', request('oidc/logout', 'POST', status.connection))).status, 204)
+  assert.equal((await invoke(access, 'state', request('state', 'GET', status.connection))).status, 401)
   access.dispose()
 })
 
 test('authorized API concurrency capped and expired grants fail closed', async () => {
   let time = Date.now()
-  const access = makeRenduAccess(local, connection, { now: () => time, exchange: async () => ({ kind: 'ok', expiresAt: time + 3000 }) })
+  const access = makeRenduAccess(local, connection, { verifyIdentity, now: () => time, exchange: async () => grantResult(time + 3000) })
   const { callback } = await start(access)
   const granted = await invoke(access, 'oidc/callback', callback)
-  const request = req('state', { cookies: cookie(granted) })
+  const cookies = cookie(granted)
+  const { connection: generation } = JSON.parse((await invoke(access, 'oidc/status', req('oidc/status', { cookies }))).body)
+  const request = req('state', { cookies, generation })
   let release
   const latch = new Promise(resolve => { release = resolve })
   let admitted = 0
@@ -157,10 +190,12 @@ test('authorized API concurrency capped and expired grants fail closed', async (
     await latch
   }))
   assert.equal(admitted, 16)
+  assert.deepEqual((await invoke(access, 'state', req('state', { mode: 'local' }))).next, { mode: 'local' })
   release()
   assert.equal((await Promise.all(burst)).filter(row => row.status === 429).length, 112)
   time += 3000
   assert.equal((await invoke(access, 'state', request)).status, 401)
+  assert.deepEqual((await invoke(access, 'state', req('state', { mode: 'local', cookies, generation }))).next, { mode: 'local' })
   access.dispose()
 })
 
@@ -183,4 +218,34 @@ test('concurrent model catalog reads share one provider lookup and reuse the cac
   assert(results.every(result => result === results[0]))
   assert.equal(await modelCatalog(ctx), results[0])
   assert.equal(listCalls, 1)
+})
+
+test('cloud operations reuse the graph reducer, while conflicts never retry a write', async () => {
+  let state = null
+  let revision = 0
+  let writes = 0
+  let conflict = false
+  const cloud = createCloud(async (url, init) => {
+    assert.equal(url, 'https://apis.stephenyang.site/rendu/api/v1/state')
+    assert.equal(init.headers.get('authorization'), 'Bearer test')
+    if (init.method !== 'PUT') return Response.json({ revision, state })
+    writes += 1
+    const next = JSON.parse(init.body)
+    assert.equal(next.revision, revision)
+    if (conflict) return new Response(null, { status: 409 })
+    state = next.state
+    revision += 1
+    return Response.json({ revision, state })
+  })
+  assert.equal((await cloud.snapshot('test')).projects.length, 0)
+  const created = await cloud.mutate('test', { action: 'create_project', title: 'Cloud', vision: 'Keep it separate' })
+  assert.equal(created.snapshot.projects[0].title, 'Cloud')
+  conflict = true
+  await assert.rejects(cloud.mutate('test', { action: 'delete_project', projectId: created.result.projectId }), { status: 409 })
+  assert.equal(writes, 2)
+  await assert.rejects(cloud.mutate('test', { action: 'dispatch' }), { status: 400 })
+  assert.equal(writes, 2)
+  const first = Object.values(state.nodes)[0]
+  first.parentId = first.id
+  await assert.rejects(cloud.snapshot('test'), { status: 502 })
 })
