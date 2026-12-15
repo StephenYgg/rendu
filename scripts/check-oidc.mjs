@@ -240,6 +240,7 @@ test('cloud operations reuse the graph reducer, while conflicts never retry a wr
   assert.equal((await cloud.snapshot('test')).projects.length, 0)
   const created = await cloud.mutate('test', { action: 'create_project', title: 'Cloud', vision: 'Keep it separate' })
   assert.equal(created.snapshot.projects[0].title, 'Cloud')
+  await assert.rejects(cloud.mutate('test', { action: 'update_project', projectId: '__proto__', title: 'Not a project' }), /找不到这个项目/)
   conflict = true
   await assert.rejects(cloud.mutate('test', { action: 'delete_project', projectId: created.result.projectId }), { status: 409 })
   assert.equal(writes, 2)

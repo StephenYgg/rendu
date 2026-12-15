@@ -974,13 +974,13 @@ function leafProgress(node: NodeRecord): number {
 }
 
 function mustProject(state: AtlasState, projectId: unknown): ProjectRecord {
-  const project = typeof projectId === 'string' ? state.projects[projectId] : undefined
+  const project = typeof projectId === 'string' && Object.hasOwn(state.projects, projectId) ? state.projects[projectId] : undefined
   if (!project) throw new Error('找不到这个项目')
   return project
 }
 
 function mustNode(state: AtlasState, nodeId: unknown): NodeRecord {
-  const node = typeof nodeId === 'string' ? state.nodes[nodeId] : undefined
+  const node = typeof nodeId === 'string' && Object.hasOwn(state.nodes, nodeId) ? state.nodes[nodeId] : undefined
   if (!node) throw new Error('找不到这个节点')
   return node
 }
