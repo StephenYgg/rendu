@@ -592,6 +592,21 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
 .rd-layout-menu button:hover{background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-layer-1))}
 .rd-layout-menu small{color:var(--dsw-alias-label-secondary);font-size:11px}
 @media(max-width:860px){.rd-body{flex-direction:column}.rd-aside{width:auto;height:46%;border-left:0;border-top:1px solid var(--dsw-alias-border-l1)}}
+/* Phone layouts only: keep the canvas below a compact, single-line toolbar.
+   Overflowing actions stay reachable by swiping instead of squeezing text vertically. */
+@media(max-width:760px) and (pointer:coarse){
+  .rd-modebar{box-sizing:border-box;flex:0 0 auto;flex-wrap:nowrap;gap:8px;padding:6px 10px;min-height:44px}
+  .rd-modebar>.rd-row{flex:none;white-space:nowrap;gap:6px}
+  .rd-modebar>.rd-muted{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .rd-modebar .rd-select{padding:6px 8px;max-width:150px}
+  .rd-header{box-sizing:border-box;flex:0 0 56px;height:56px;min-width:0;flex-wrap:nowrap;gap:6px;padding:6px 10px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;touch-action:pan-x}
+  .rd-header::-webkit-scrollbar{display:none}
+  .rd-header>.rd-row{flex:0 0 auto;white-space:nowrap}
+  .rd-header .rd-subtitle,.rd-header>.rd-grow{display:none}
+  .rd-header>.rd-select{flex:0 0 auto;min-width:0;width:clamp(100px,34vw,180px);text-overflow:ellipsis;white-space:nowrap}
+  .rd-header>.rd-button{flex:none;white-space:nowrap;min-height:36px;padding:0 8px}
+  .rd-header>.rd-icon-button{width:36px;padding:0}
+}
 `
 
     function formatStamp(value?: string) {
