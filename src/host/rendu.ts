@@ -35,6 +35,7 @@ export function apply(ctx: RenduContext): void {
     }
     const access = makeRenduAccess(ctx.webServer.getOrigin(), {
       desktop, browserIdentity,
+      reportRenewal(stage) { if (stage !== 'refresh-ok') ctx.logger?.warn?.(`Rendu SaaS renewal: ${stage}`) },
       revalidateBrowser(headers, identity, signal) {
         const { peer } = ctx.connection.authentication.authenticate({ headers, signal }) as { peer?: RenduPeer }
         return peer?.principal.kind === 'owner' && !peer.signal.aborted && browserIdentity(peer) === identity
