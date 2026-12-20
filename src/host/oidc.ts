@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import * as oauth from 'oauth4webapi'
-import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose'
-import { verifyCloudIdentity } from './cloud.js'
+import { createRemoteJWKSet, customFetch, decodeJwt, jwtVerify } from 'jose'
+import { CloudError, verifyCloudIdentity } from './cloud.js'
 
 export const ROUTE_PREFIX = '/api/rendu'
 export const CALLBACK_PATH = `${ROUTE_PREFIX}/oidc/callback`
@@ -16,6 +16,8 @@ const ROLE = 'rendu'
 const ALGORITHMS = ['EdDSA', 'Ed25519', 'RS256', 'RS384', 'RS512']
 const ATTEMPT_MS = 5 * 60_000
 const SESSION_MS = 15 * 60_000
+const REFRESHABLE_SESSION_MS = 12 * 60 * 60_000
+const TOKEN_MAX = 16384
 const TOKEN = /^[A-Za-z0-9_-]{43}$/
 const DSH_COOKIE = /^v1\.[A-Za-z0-9_-]{1,3000}\.[A-Za-z0-9_-]{43}$/
 const random = () => randomBytes(32).toString('base64url')
@@ -60,37 +62,74 @@ export function makeProvider(fetchRequest = boundedFetch) {
   const jwks = createRemoteJWKSet(new URL(as.jwks_uri!), {
     [customFetch]: (url, init) => fetchRequest(url, init),
   })
-  return async function exchange(attempt: Attempt, callback: URLSearchParams, signal: AbortSignal) {
-    const params = oauth.validateAuthResponse(as, client, callback, attempt.state)
-    const tokenRequestedAt = Date.now()
-    const response = await oauth.authorizationCodeGrantRequest(as, client, oauth.None(), params,
-      `${attempt.origin}${CALLBACK_PATH}`, attempt.verifier, { signal, [oauth.customFetch]: fetchRequest })
-    const tokens = await oauth.processAuthorizationCodeResponse(as, client, response, {
-      expectedNonce: attempt.nonce, requireIdToken: true,
-    })
-    if (!tokens.id_token || tokens.id_token.length > 16384) throw new Error('invalid ID token')
-    const { payload } = await jwtVerify(tokens.id_token, async (header) => {
+  async function verifyId(token: string, nonce: string, initial: boolean) {
+    if (token.length > TOKEN_MAX) throw new Error('invalid ID token')
+    const { payload } = await jwtVerify(token, async (header) => {
       if (!header.kid || header.kid.length > 256) throw new Error('invalid key id')
       try { return await jwks(header) } catch (error) {
         if ((header.alg !== 'EdDSA' && header.alg !== 'Ed25519') || !(error instanceof Error) ||
           !('code' in error) || error.code !== 'ERR_JWKS_NO_MATCHING_KEY') throw error
         return jwks({ ...header, alg: header.alg === 'EdDSA' ? 'Ed25519' : 'EdDSA' })
       }
-    }, { issuer: ISSUER, audience: CLIENT_ID, algorithms: ALGORITHMS, requiredClaims: ['sub', 'iat', 'exp', 'nonce'] })
-    if (!payload.sub?.trim() || payload.sub.length > 255 || payload.nonce !== attempt.nonce ||
+    }, { issuer: ISSUER, audience: CLIENT_ID, algorithms: ALGORITHMS, requiredClaims: ['sub', 'iat', 'exp', ...(initial ? ['nonce'] : [])] })
+    if (typeof payload.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 255 ||
+      ((initial || payload.nonce !== undefined) && payload.nonce !== nonce) ||
       (payload.typ !== undefined && payload.typ !== 'Id') || payload.azp !== CLIENT_ID ||
       (Array.isArray(payload.aud) && payload.aud.some(value => value !== CLIENT_ID)) ||
       typeof payload.iat !== 'number' || payload.iat > Date.now() / 1000 + 10 || typeof payload.exp !== 'number') {
       throw new Error('invalid claims')
     }
-    if (!Array.isArray(payload.roles) || !payload.roles.every(role => typeof role === 'string') || !payload.roles.includes(ROLE)) {
-      return { kind: 'role' } as const
-    }
-    if (tokens.token_type !== 'bearer' || !tokens.access_token || tokens.access_token.length > 16384 ||
-        typeof tokens.expires_in !== 'number' || tokens.expires_in <= 0) throw new Error('invalid access token')
-    return { kind: 'ok', subject: payload.sub, accessToken: tokens.access_token,
-      expiresAt: Math.min(payload.exp * 1000, tokenRequestedAt + tokens.expires_in * 1000) } as const
+    const role = Array.isArray(payload.roles) && payload.roles.every(item => typeof item === 'string') && payload.roles.includes(ROLE)
+    return { subject: payload.sub, expiresAt: payload.exp * 1000, role }
   }
+  async function exchange(attempt: Attempt, callback: URLSearchParams, signal: AbortSignal) {
+    const params = oauth.validateAuthResponse(as, client, callback, attempt.state)
+    const started = Date.now()
+    const response = await oauth.authorizationCodeGrantRequest(as, client, oauth.None(), params,
+      `${attempt.origin}${CALLBACK_PATH}`, attempt.verifier, { signal, [oauth.customFetch]: fetchRequest })
+    const tokens = await oauth.processAuthorizationCodeResponse(as, client, response, { expectedNonce: attempt.nonce, requireIdToken: true })
+    if (!tokens.id_token) throw new Error('missing ID token')
+    const id = await verifyId(tokens.id_token, attempt.nonce, true)
+    if (!id.role) return { kind: 'role' } as const
+    const access = accessTokens(tokens, started)
+    return { kind: 'ok', subject: id.subject, ...access,
+      expiresAt: access.refreshToken ? access.expiresAt : Math.min(id.expiresAt, access.expiresAt) } as const
+  }
+  async function refresh(token: string, subject: string, nonce: string, signal: AbortSignal): Promise<AccessTokens> {
+    const started = Date.now()
+    const response = await oauth.refreshTokenGrantRequest(as, client, oauth.None(), token, { signal, [oauth.customFetch]: fetchRequest })
+    const tokens = await oauth.processRefreshTokenResponse(as, client, response)
+    if (tokens.id_token !== undefined) {
+      const id = await verifyId(tokens.id_token, nonce, false)
+      if (id.subject !== subject || !id.role) throw new Error('invalid refreshed identity')
+    }
+    // Rauthy rotates refresh tokens. Never reuse the submitted token after the response or an unknown outcome.
+    return accessTokens(tokens, started)
+  }
+  return Object.assign(exchange, { refresh })
+}
+
+const defaultProvider = makeProvider()
+
+interface AccessTokens { expiresAt: number, accessToken: string, refreshToken?: string }
+function accessTokens(tokens: oauth.TokenEndpointResponse, started: number): AccessTokens {
+  if (tokens.token_type !== 'bearer' || !tokens.access_token || tokens.access_token.length > TOKEN_MAX ||
+      typeof tokens.expires_in !== 'number' || !Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0 ||
+      !Number.isSafeInteger(started + tokens.expires_in * 1000)) throw new Error('invalid access token')
+  const refreshToken = tokens.refresh_token
+  if (refreshToken !== undefined && (!refreshToken || refreshToken.length > TOKEN_MAX)) throw new Error('invalid refresh token')
+  return { accessToken: tokens.access_token, expiresAt: started + tokens.expires_in * 1000, refreshToken }
+}
+
+function refreshAt(tokens: AccessTokens) {
+  // Rauthy can revoke a grant for use before nbf. Unverified claims only delay use, never grant access.
+  const token = tokens.refreshToken
+  if (!token) return tokens.expiresAt
+  try {
+    const { nbf } = decodeJwt(token)
+    if (typeof nbf === 'number' && Number.isSafeInteger(nbf * 1000)) return Math.max(tokens.expiresAt - 45_000, nbf * 1000 + 1000)
+  } catch { /* opaque refresh token */ }
+  return tokens.expiresAt
 }
 
 interface Attempt extends Binding {
@@ -105,7 +144,18 @@ interface Attempt extends Binding {
   desktopSignal?: AbortSignal
 }
 interface Binding { origin: string, dsh: string | undefined, desktop?: string }
-interface Grant extends Binding { expiresAt: number, accessToken: string, connection: string }
+interface Grant extends Binding {
+  hardExpiresAt: number
+  tokens: AccessTokens
+  subject: string
+  nonce: string
+  connection: string
+  pending?: AccessTokens
+  retryVerifyAt?: number
+  inFlight?: Promise<void>
+  blocked?: boolean
+  desktopSignal?: AbortSignal
+}
 type RouteAccess = { mode: 'local' } | { mode: 'saas', accessToken: string }
 export interface RenduPeer {
   id: string
@@ -174,9 +224,10 @@ async function remoteAdmin(listener: string, session: string, signal: AbortSigna
 }
 
 export function makeRenduAccess(listener: string, {
-  exchange = makeProvider(), checkAdmin = remoteAdmin, verifyIdentity = verifyCloudIdentity, now = Date.now,
+  exchange = defaultProvider, refresh = defaultProvider.refresh, checkAdmin = remoteAdmin, verifyIdentity = verifyCloudIdentity, now = Date.now,
   desktop = false, browserIdentity = (_peer: RenduPeer): string | undefined => undefined,
   revalidateBrowser = (_headers: IncomingMessage['headers'], _identity: string, _signal: AbortSignal): boolean => false,
+  reportRenewal = (_stage: string) => {},
 } = {}) {
   const attempts = new Map<string, Attempt>()
   const grants = new Map<string, Grant>()
@@ -184,15 +235,86 @@ export function makeRenduAccess(listener: string, {
   const shutdown = new AbortController()
   let callbacks = 0
   const apiRequests = { local: 0, saas: 0 }
-  const current = (key: string | undefined) => key && (grants.get(key)?.expiresAt ?? 0) > now() ? grants.get(key) : undefined
+  const live = (grant: Grant) => !grant.desktopSignal?.aborted && grant.hardExpiresAt > now() && (grant.tokens.expiresAt > now() ||
+    (!grant.blocked && Boolean(grant.tokens.refreshToken || grant.inFlight || (grant.pending && grant.pending.expiresAt > now()))))
+  const current = (key: string | undefined) => {
+    const grant = key ? grants.get(key) : undefined
+    return grant && live(grant) ? grant : undefined
+  }
   function prune() {
     const time = now()
     for (const [key, value] of attempts) if (value.expiresAt <= time) attempts.delete(key)
-    for (const [key, value] of grants) if (value.expiresAt <= time) grants.delete(key)
+    for (const [key, value] of grants) if (!live(value)) grants.delete(key)
   }
-  const expiryTimer = setInterval(prune, 30_000)
+  // Desktop grants are tied to the admitted native peer. Maintain them even when
+  // the panel is hidden or unmounted; Web grants remain request-driven.
+  function maintain() {
+    prune()
+    const jobs: Promise<void>[] = []
+    for (const [key, grant] of grants) {
+      if (grant.desktop && grant.desktopSignal && !grant.desktopSignal.aborted) {
+        const job = renew(key, grant)
+        if (job) jobs.push(job)
+      }
+    }
+    return Promise.all(jobs)
+  }
+  const expiryTimer = setInterval(maintain, 5000)
   expiryTimer.unref()
   const same = (value: Binding | undefined, binding: Binding) => value?.origin === binding.origin && value.dsh === binding.dsh && value.desktop === binding.desktop
+  function renew(key: string, grant: Grant) {
+    const valid = () => !shutdown.signal.aborted && !grant.desktopSignal?.aborted && grants.get(key) === grant && grant.hardExpiresAt > now()
+    if (!valid()) return
+    if (grant.inFlight) return grant.inFlight
+    if (grant.blocked || (grant.pending ? (grant.retryVerifyAt ?? 0) > now() : !grant.tokens.refreshToken || refreshAt(grant.tokens) > now())) return
+    const job = Promise.resolve().then(async () => {
+      if (!valid()) return
+      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(8000)])
+      if (!grant.pending) {
+        const token = grant.tokens.refreshToken!
+        delete grant.tokens.refreshToken // Spend before I/O, even when the outcome is unknown.
+        try {
+          const candidate = await refresh(token, grant.subject, grant.nonce, signal)
+          if (!valid()) return
+          grant.pending = candidate
+        } catch (error) {
+          if (valid()) {
+            grant.blocked = true
+            reportRenewal(error instanceof oauth.ResponseBodyError ? 'refresh-rejected' : 'refresh-failed')
+          }
+          return
+        }
+      }
+      const candidate = grant.pending
+      if (candidate.expiresAt <= now()) {
+        delete grant.pending
+        grant.blocked = true
+        return
+      }
+      try {
+        const subject = await verifyIdentity(candidate.accessToken, signal)
+        if (!valid()) return
+        delete grant.pending
+        if (subject !== grant.subject) {
+          reportRenewal('subject-mismatch')
+          grants.delete(key)
+          return
+        }
+        grant.tokens = candidate
+        reportRenewal('refresh-ok')
+      } catch (error) {
+        if (!valid()) return
+        if (error instanceof CloudError && error.status === 401) {
+          reportRenewal('identity-rejected')
+          grants.delete(key)
+        } else {
+          reportRenewal('identity-unavailable')
+          grant.retryVerifyAt = now() + 5000 // Retry verification only, never the token exchange.
+        }
+      }
+    })
+    return grant.inFlight = job.finally(() => { delete grant.inFlight })
+  }
   const authorizationUrl = ({ origin, state, nonce, verifier }: Attempt) => {
     const url = new URL(as.authorization_endpoint!)
     url.search = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: `${origin}${CALLBACK_PATH}`, response_type: 'code',
@@ -279,19 +401,21 @@ export function makeRenduAccess(listener: string, {
         const result = await exchange(attempt, params, signal)
         if (result.kind === 'role') return complete('role')
         if (await verifyIdentity(result.accessToken, signal) !== result.subject) return complete('failed')
-        const expiresAt = Math.min(result.expiresAt, now() + SESSION_MS)
+        const tokens: AccessTokens = { expiresAt: result.expiresAt, accessToken: result.accessToken, refreshToken: result.refreshToken }
+        const hardExpiresAt = tokens.refreshToken ? (attempt.desktop ? Infinity : now() + REFRESHABLE_SESSION_MS) : Math.min(tokens.expiresAt, now() + SESSION_MS)
         if (dsh && !await checkAdmin(listener, dsh, signal)) return complete('failed')
         if (attempt.verifyBrowser && !attempt.verifyBrowser(signal)) return complete('failed')
         if (signal.aborted || res.destroyed || (key && attempts.get(key)) !== attempt || attempt.expiresAt <= now()) return complete('failed')
-        const age = Math.floor((expiresAt - now()) / 1000)
-        if (age < 1) return complete('failed')
+        const age = Math.floor((hardExpiresAt - now()) / 1000)
+        if (age < 1 || tokens.expiresAt <= now()) return complete('failed')
         prune()
         const desktopKey = attempt.desktop ? `desktop:${attempt.desktop}` : undefined
         const previous = desktopKey ?? (sessionKey && same(current(sessionKey), attempt) ? sessionKey : undefined)
         if (!(previous && grants.has(previous)) && grants.size >= 128) return complete('busy')
         if (previous) grants.delete(previous)
         const grantKey = desktopKey ?? random()
-        grants.set(grantKey, { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop, expiresAt, accessToken: result.accessToken, connection: random() })
+        grants.set(grantKey, { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop,
+          hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: attempt.desktopSignal })
         complete('ok', desktopKey ? [] : [setCookie(origin, 'session', grantKey, age), setCookie(origin, 'attempt', '', 0)])
       } catch { complete('failed') } finally {
         if (key && !attempt.desktop) attempts.delete(key)
@@ -347,11 +471,22 @@ export function makeRenduAccess(listener: string, {
     if (mode === 'saas' && !matched) return sendJson(res, 401, { error: 'rendu-login' })
     if (apiRequests[mode] >= 16) return sendJson(res, 429, { error: 'rendu-busy' })
     apiRequests[mode] += 1
-    try { await next(matched ? { mode: 'saas', accessToken: matched.accessToken } : { mode: 'local' }) }
+    try {
+      if (matched && sessionKey) {
+        const renewal = renew(sessionKey, matched)
+        if (renewal) await renewal
+        if (peer.signal.aborted || res.destroyed || shutdown.signal.aborted) return
+        if (session() !== matched) return sendJson(res, 401, { error: 'rendu-login' })
+        if (matched.tokens.expiresAt <= now()) return sendJson(res, matched.pending ? 503 : 401,
+          { error: matched.pending ? '云端暂时无法确认续期，请稍后重试。' : 'rendu-login' })
+        await next({ mode: 'saas', accessToken: matched.tokens.accessToken })
+      } else await next({ mode: 'local' })
+    }
     finally { apiRequests[mode] -= 1 }
   }
   return {
     handle,
+    maintain,
     dispose() { shutdown.abort(); clearInterval(expiryTimer); attempts.clear(); grants.clear() },
   }
 }

@@ -4,7 +4,7 @@ import test from 'node:test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeProvider, makeRenduAccess } from '../lib/oidc.js'
 import { modelCatalog } from '../lib/rendu.js'
-import { createCloud } from '../lib/cloud.js'
+import { CloudError, createCloud } from '../lib/cloud.js'
 
 const local = 'http://127.0.0.1:19003'
 const publicOrigin = 'https://dsh.stephenyang.site'
@@ -133,7 +133,7 @@ test('actual code exchange validates S256, signature, nonce, audience and exact 
       const [a, b, signature] = token.split('.')
       token = `${a}.${b}.${signature.replace(/^./, s => s === 'A' ? 'B' : 'A')}`
     }
-    return Response.json({ access_token: 'test', token_type: 'Bearer', expires_in: 120, id_token: token })
+    return Response.json({ access_token: 'test', token_type: 'Bearer', expires_in: 120, id_token: token, refresh_token: 'initial-refresh' })
   })
   const access = makeAccess(local, { exchange: provider, verifyIdentity: async (token) => {
     assert.equal(token, 'test')
@@ -192,6 +192,140 @@ test('DSH cookie binding, single-spend callback, account generation and logout',
   access.dispose()
 })
 
+test('refresh uses the public client flow and validates refreshed ID tokens when supplied', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('EdDSA')
+  let variant = 'absent'
+  const provider = makeProvider(async (url, options) => {
+    if (url === `${issuer}oidc/certs`) return Response.json({ keys: [{ ...await exportJWK(publicKey), kid: 'fixture', alg: 'Ed25519' }] })
+    assert.equal(url, `${issuer}oidc/token`)
+    const form = new URLSearchParams(options.body)
+    assert.equal(form.get('client_id'), 'rendu')
+    assert.equal(form.get('grant_type'), 'refresh_token')
+    assert.equal(form.get('refresh_token'), 'old-refresh')
+    assert.equal(form.has('client_secret'), false)
+    const id_token = variant === 'absent' ? undefined : await new SignJWT({ azp: 'rendu', typ: 'Id', roles: ['rendu'], ...(variant === 'nonce' && { nonce: 'wrong' }) })
+      .setProtectedHeader({ alg: 'EdDSA', kid: 'fixture' }).setIssuer(issuer).setAudience('rendu')
+      .setSubject(variant === 'subject' ? 'other-user' : 'fixture-user').setIssuedAt().setExpirationTime('2m').sign(privateKey)
+    return Response.json({ access_token: 'new-access', token_type: 'Bearer', expires_in: 120, refresh_token: 'new-refresh', id_token })
+  })
+  const refresh = () => provider.refresh('old-refresh', 'fixture-user', 'original-nonce', new AbortController().signal)
+  assert.equal((await refresh()).refreshToken, 'new-refresh')
+  variant = 'valid'
+  assert.equal((await refresh()).accessToken, 'new-access')
+  variant = 'nonce'
+  await assert.rejects(refresh(), /invalid claims/)
+  variant = 'subject'
+  await assert.rejects(refresh(), /invalid refreshed identity/)
+})
+
+async function refreshFixture(t, options = {}) {
+  let time = 1_800_000_000_000
+  const access = makeAccess(local, {
+    verifyIdentity, now: () => time,
+    exchange: async () => ({ ...grantResult(time + 60_000), refreshToken: 'old-refresh' }),
+    ...options,
+  })
+  t.after(() => access.dispose())
+  const { callback } = await start(access)
+  const response = await invoke(access, 'oidc/callback', callback)
+  assert.match(response.headers['Set-Cookie'][0], /Max-Age=43200/)
+  const cookies = cookie(response)
+  const status = async () => JSON.parse((await invoke(access, 'oidc/status', req('oidc/status', { cookies }))).body)
+  const { connection: generation } = await status()
+  const call = (action = 'state', method = 'GET') => invoke(access, action, req(action, { cookies, method, generation }))
+  return { call, status, advance: (ms) => { time += ms }, now: () => time }
+}
+
+test('16 requests share one rotation; status stays read-only and connection generation is stable', async t => {
+  const spends = []
+  const checked = []
+  const f = await refreshFixture(t, {
+    verifyIdentity: async token => { checked.push(token); return 'fixture-user' },
+    refresh: async (token, subject) => {
+      spends.push(token)
+      assert.equal(subject, 'fixture-user')
+      return { accessToken: `access-${spends.length}`, refreshToken: `refresh-${spends.length}`, expiresAt: f.now() + 60_000 }
+    },
+  })
+  const before = await f.status()
+  f.advance(61_000)
+  assert.deepEqual(await f.status(), before)
+  assert.deepEqual(spends, [])
+  const responses = await Promise.all(Array.from({ length: 16 }, () => f.call()))
+  assert(responses.every(r => r.next?.accessToken === 'access-1'))
+  assert.deepEqual(spends, ['old-refresh'])
+  assert.deepEqual(checked, ['test', 'access-1'])
+  f.advance(61_000)
+  assert.equal((await f.call()).next.accessToken, 'access-2')
+  assert.deepEqual(spends, ['old-refresh', 'refresh-1'])
+  f.advance(12 * 60 * 60_000)
+  assert.equal((await f.call()).status, 401)
+  assert.equal(spends.length, 2)
+})
+
+test('a temporarily unavailable identity check retries only verification, not the refresh token', async t => {
+  let spends = 0, checks = 0
+  const f = await refreshFixture(t, {
+    refresh: async () => { spends += 1; return { accessToken: 'candidate', expiresAt: f.now() + 60_000 } },
+    verifyIdentity: async token => {
+      if (token === 'candidate' && ++checks === 1) throw new CloudError(502, 'unavailable')
+      return 'fixture-user'
+    },
+  })
+  f.advance(61_000)
+  assert.equal((await f.call()).status, 503)
+  assert.equal((await f.call()).status, 503)
+  f.advance(5000)
+  assert.equal((await f.call()).next.accessToken, 'candidate')
+  assert.deepEqual([spends, checks], [1, 2])
+})
+
+test('Rauthy not-before window prevents early rotation', async t => {
+  const startAt = 1_800_000_000_000
+  const payload = Buffer.from(JSON.stringify({ nbf: (startAt + 55_000) / 1000 })).toString('base64url')
+  let spends = 0
+  const f = await refreshFixture(t, {
+    exchange: async () => ({ ...grantResult(startAt + 60_000), refreshToken: `e30.${payload}.test` }),
+    refresh: async () => { spends += 1; return { accessToken: 'rotated', expiresAt: f.now() + 60_000 } },
+  })
+  f.advance(55_000)
+  assert.equal((await f.call()).next.accessToken, 'test')
+  assert.equal(spends, 0)
+  f.advance(1000)
+  assert.equal((await f.call()).next.accessToken, 'rotated')
+  assert.equal(spends, 1)
+})
+
+test('uncertain refresh outcome never reuses the old credential', async t => {
+  let spends = 0
+  const f = await refreshFixture(t, { refresh: async () => { spends += 1; throw new Error('unknown outcome') } })
+  f.advance(61_000)
+  assert.equal((await f.call()).status, 401)
+  assert.equal((await f.call()).status, 401)
+  assert.equal((await f.status()).authenticated, false)
+  assert.equal(spends, 1)
+})
+
+test('logout wins over in-flight refresh; another subject cannot take over', async t => {
+  let finish
+  const f = await refreshFixture(t, { refresh: () => new Promise(resolve => { finish = resolve }) })
+  f.advance(61_000)
+  const request = f.call()
+  await Promise.resolve()
+  assert.equal((await f.call('oidc/logout', 'POST')).status, 204)
+  finish({ accessToken: 'new', expiresAt: f.now() + 60_000 })
+  assert.equal((await request).status, 401)
+  assert.equal((await f.status()).authenticated, false)
+
+  const other = await refreshFixture(t, {
+    refresh: async () => ({ accessToken: 'other', expiresAt: other.now() + 60_000 }),
+    verifyIdentity: async token => token === 'other' ? 'second-user' : 'fixture-user',
+  })
+  other.advance(61_000)
+  assert.equal((await other.call()).status, 401)
+  assert.equal((await other.status()).authenticated, false)
+})
+
 test('authorized API concurrency capped and expired grants fail closed', async () => {
   let time = Date.now()
   const access = makeAccess(local, { verifyIdentity, now: () => time, exchange: async () => grantResult(time + 3000) })
@@ -224,9 +358,13 @@ test('Desktop hands off to the dynamic loopback callback and binds the grant to 
   const credential = `dsh-desktop-session=${'d'.repeat(43)}`
   let exchanges = 0
   let exchangeOutcome = 'ok'
-  const access = makeAccess(origin, { desktop: true, verifyIdentity, exchange: async () => {
+  let time = Date.now(), refreshes = 0
+  const access = makeAccess(origin, { desktop: true, verifyIdentity, now: () => time, refresh: async () => {
+    refreshes++
+    return { accessToken: 'rotated', refreshToken: 'next-refresh', expiresAt: time + 60_000 }
+  }, exchange: async () => {
     exchanges++
-    return exchangeOutcome === 'role' ? { kind: 'role' } : grantResult(Date.now() + 60_000)
+    return exchangeOutcome === 'role' ? { kind: 'role' } : { ...grantResult(time + 60_000), refreshToken: 'first-refresh' }
   } })
   const native = (action, options = {}) => {
     const request = req(action, { origin, cookies: credential, ...options })
@@ -276,7 +414,17 @@ test('Desktop hands off to the dynamic loopback callback and binds the grant to 
   const different = { ...native('state', { generation: connection }), peer: { ...nativePeer, id: 'other-native' } }
   assert.equal((await invoke(access, 'state', different)).status, 401)
   assert.deepEqual((await invokeNative('state', { generation: connection })).next, { mode: 'saas', accessToken: 'test' })
+  time += 61_000
+  await access.maintain()
+  assert.equal(refreshes, 1, 'Host renews without a panel request')
+  time += 13 * 60 * 60_000
+  await access.maintain()
+  assert.equal(refreshes, 2, 'Desktop has no artificial 12-hour sign-in limit')
+  assert.deepEqual((await invokeNative('state', { generation: connection })).next, { mode: 'saas', accessToken: 'rotated' })
   assert.equal((await invokeNative('oidc/logout', { method: 'POST', generation: connection })).status, 204)
+  time += 61_000
+  await access.maintain()
+  assert.equal(refreshes, 2, 'logout stops background renewal')
   assert.equal((await status()).authenticated, false)
   const revoked = await launch()
   abort.abort()

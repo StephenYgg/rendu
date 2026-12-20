@@ -402,8 +402,8 @@ loader.load({
     const CSS = `
 .rd-page{position:relative;height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit}
 .rd-header{display:flex;align-items:center;gap:8px;min-height:56px;padding:8px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);-webkit-app-region:drag;app-region:drag;user-select:none}
-.rd-header button,.rd-header select,.rd-header input,.rd-header a{-webkit-app-region:no-drag;app-region:no-drag}
-.rd-modebar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:6px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+.rd-header button,.rd-header select,.rd-header input,.rd-header a,.rd-modebar label,.rd-modebar button,.rd-modebar select,.rd-modebar input,.rd-modebar a{-webkit-app-region:no-drag;app-region:no-drag}
+.rd-modebar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:6px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);-webkit-app-region:drag;app-region:drag;user-select:none}
 .rd-modebar .rd-muted{font-size:12px}
 .rd-panel-body{position:relative;flex:1;min-height:0}
 .rd-mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);flex:none}
@@ -720,7 +720,7 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
       }
       const tr = props.translate
       return h('div', { className: 'rd-page' }, h('style', null, CSS),
-        h('div', { className: 'rd-modebar' },
+        h('div', { className: 'rd-modebar', title: tr('headerGesture') },
           h('label', { className: 'rd-row' }, tr('dataMode'),
             h('select', { className: 'rd-select', value: mode, onChange: selectMode },
               h('option', { value: 'local' }, tr('modeLocal')), h('option', { value: 'saas' }, tr('modeSaas')))),
