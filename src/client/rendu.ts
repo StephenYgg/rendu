@@ -550,7 +550,10 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
 .rd-more{display:inline-flex;margin-top:8px;border:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:11px;letter-spacing:.04em;padding:2px 0;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .rd-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .rd-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
-.rd-banner{margin:8px 14px 0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);font-size:13px;line-height:1.45}
+.rd-banner{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;margin:8px 14px 0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);font-size:13px;line-height:1.45}
+.rd-banner-message{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}
+.rd-banner .rd-banner-dismiss{flex:none;margin-left:auto;min-height:30px;padding:0 14px;white-space:nowrap;border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);font-weight:600}
+.rd-banner .rd-banner-dismiss:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,var(--dsw-alias-bg-layer-1))}
 .rd-banner.error{border-color:var(--dsw-alias-state-error-primary)}
 .rd-banner.warn{border-color:var(--dsw-alias-state-warn-primary)}
 .rd-empty{margin:auto;max-width:460px;padding:28px;text-align:left}
@@ -1239,8 +1242,8 @@ body[data-ds-dark-theme] .rd-page[data-style=cycle] .rd-bagua,body[data-ds-dark-
             title: hidden ? tr('showOverview') : tr('hideOverview'),
             onClick: () => { void command('set_overview', { hidden: !hidden }).catch(() => {}) },
           }, h(OverviewIcon, { open: !hidden }))),
-        error ? h('div', { className: 'rd-banner error', role: 'alert' }, error, ' ', h('button', { className: 'rd-link', type: 'button', onClick: () => setError('') }, tr('dismiss'))) : null,
-        notice ? h('div', { className: 'rd-banner warn', role: 'status' }, notice, ' ', h('button', { className: 'rd-link', type: 'button', onClick: () => setNotice('') }, tr('dismiss'))) : null,
+        error ? h('div', { className: 'rd-banner error', role: 'alert' }, h('span', { className: 'rd-banner-message' }, error), h('button', { className: 'rd-button rd-banner-dismiss', type: 'button', onClick: () => setError('') }, tr('dismiss'))) : null,
+        notice ? h('div', { className: 'rd-banner warn', role: 'status' }, h('span', { className: 'rd-banner-message' }, notice), h('button', { className: 'rd-button rd-banner-dismiss', type: 'button', onClick: () => setNotice('') }, tr('dismiss'))) : null,
         !snapshot && booting ? h('div', { className: 'rd-empty' }, h('p', { className: 'rd-muted' }, tr('loading'))) : null,
         snapshot && !active && page === 'board' ? h('div', { className: 'rd-empty' },
           h('div', { className: 'rd-kicker' }, tr('rootBadge')),
