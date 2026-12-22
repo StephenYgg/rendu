@@ -12,15 +12,16 @@ import { associateProduced, importSessionHistory, producedFromText, producedFrom
 import { RenduStore } from './store.js'
 import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeRenduAccess, ROUTE_PREFIX, sendJson, type RenduPeer } from './oidc.js'
 import { cloud, CloudError } from './cloud.js'
+import { runCloudTool } from './cloud-tool.js'
 import { createDesktopGrantStore, type DesktopGrantCredentials } from './desktop-grant-store.js'
 
 export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController', 'llm']
 export { ROUTE_PREFIX }
 
 const PROMPT = [
-  'Rendu (`rendu`) stores a hierarchical vision. Each project has one root vision.',
-  'Before executing, splitting, or judging a node, call action "brief" and use the core vision, the ancestor requirements, the sibling branches, and the linked sessions.',
-  'Write status, progress, notes, and deadlines back with update_node or set_status. Progress is your judgment. Reaching 100 marks the node 完成待确认; do not mark it done, a person confirms that. Link extra conversations with link_session. When you create an HTML, Markdown, or CSV file, or get an HTML address, call add_output with its path. The node link, filename, and creation time are stored in Rendu. Do not delete the root vision node.',
+  '任督二脉仅用于用户明确指定的任督项目/节点或已关联的任督工作，不要把普通任务、会话 Goal 或交付文件自动录入任督。未经用户明确要求在任督创建项目或子节点，不得调用创建操作；不要用其他接口绕过。删除也须用户明确指定。',
+  '工具 rendu 默认 mode=local；只有用户指明 SaaS/云端任督时使用 mode=saas，并在同一任务的查询和更新中始终保持该模式。两种模式严格隔离，禁止找不到节点或登录失败时切换模式补建。',
+  '执行或评估既有任督节点前，先 brief 阅读宗旨、上级和兄弟分支，再按实际工作更新进度、状态、笔记及截止日。100 表示完成待确认，不要直接标完成。仅对明确关联的本地节点登记会话和产出；云端暂不支持本地会话/文件关联。不可删除根节点。',
 ].join(' ')
 
 export function apply(ctx: RenduContext): void {
@@ -81,7 +82,7 @@ export function apply(ctx: RenduContext): void {
           : handle(ctx, service, req, res, url, action))
       },
     })
-    const disposeTool = ctx.tools.register(toolDefinition(service, access.renewalStatus))
+    const disposeTool = ctx.tools.register(toolDefinition(service, access))
     const disposeEvents = ctx.on('session/event', (session, event) => noteSessionEvent(service, session, event))
     void backfillUnwatched(service, () => disposed)
     const disposePrompt = ctx.systemPrompt.section({
@@ -317,21 +318,22 @@ class RenduService {
   }
 }
 
-function toolDefinition(service: RenduService, renewalStatus: ReturnType<typeof makeRenduAccess>['renewalStatus']) {
+function toolDefinition(service: RenduService, access: Pick<ReturnType<typeof makeRenduAccess>, 'renewalStatus' | 'withDesktopGrant'>) {
   return {
     name: 'rendu',
-    description: '读取或更新任督二脉愿景图。执行、拆分或判断节点前，先用 action=brief 看核心宗旨、上级链路、兄弟分支和已关联会话。进度由你判断，用 update_node 写入；到 100 会变成完成待确认，不要直接标完成。用 link_session 关联已有会话。不能删除主节点。',
+    description: '查询或维护任督二脉愿景图。默认本地；显式 mode=saas 操作已登录的桌面云端账号。新建和删除须用户明确要求。执行或评估节点前用 brief 阅读上下文，进度 100 为完成待确认。',
     parameters: {
       type: 'object',
       additionalProperties: true,
       required: ['action'],
       properties: {
+        mode: { type: 'string', enum: ['local', 'saas'], description: '数据模式，默认 local。saas 仅支持已登录的桌面账号，失败不回退本地。' },
         action: {
           type: 'string',
-          enum: ['list', 'brief', 'create_project', 'create_node', 'update_node', 'set_status', 'delete_node', 'evaluate', 'link_session', 'unlink_session', 'add_output', 'list_outputs', 'set_refresh', 'renewal_status'],
+          enum: ['list', 'brief', 'create_project', 'create_node', 'update_project', 'delete_project', 'update_node', 'set_status', 'delete_node', 'evaluate', 'link_session', 'unlink_session', 'add_output', 'list_outputs', 'set_refresh', 'renewal_status'],
           description: 'list 列出项目；brief 读取节点；renewal_status 只读检查桌面 SaaS 续期状态，不返回凭据。',
         },
-        projectId: { type: 'string', description: '项目 id。evaluate 时必填。' },
+        projectId: { type: 'string', description: '项目 id。evaluate、update_project、delete_project 时必填。' },
         nodeId: { type: 'string', description: '节点 id。brief、update_node、set_status、delete_node、link_session、unlink_session 时必填。' },
         parentId: { type: 'string', description: '父节点 id。create_node 时必填。' },
         side: { type: 'string', enum: ['left', 'right'], description: '新节点放在父节点左侧还是右侧。默认 right。' },
@@ -368,9 +370,12 @@ function toolDefinition(service: RenduService, renewalStatus: ReturnType<typeof 
       const action = args && typeof args === 'object' ? (args as { action?: unknown }).action : ''
       return action === 'list' || action === 'brief' || action === 'renewal_status'
     },
-    async execute(args: unknown) {
-      if (args && typeof args === 'object' && (args as { action?: unknown }).action === 'renewal_status') return renewalStatus()
-      return runTool(service, args && typeof args === 'object' ? args as Record<string, unknown> : {})
+    async execute(args: unknown, exec?: { signal?: AbortSignal }) {
+      const input = asRecord(args) ?? {}
+      if (input.mode !== undefined && input.mode !== 'local' && input.mode !== 'saas') throw new Error('任督数据模式必须是 local 或 saas。')
+      if (input.action === 'renewal_status') return access.renewalStatus()
+      if (input.mode === 'saas') return runCloudTool(input, fn => access.withDesktopGrant(fn, exec?.signal))
+      return runTool(service, input)
     },
   }
 }

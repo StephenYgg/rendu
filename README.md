@@ -7,11 +7,22 @@
 ## 数据
 
 - **本地（默认）**：直接读写 DSH Host 上的 `~/.dsh/rendu/rendu.sqlite`，不需要 Auth 登录。已有愿景图、会话关联、Agent 派发和文件产出仍在本地。
-- **SaaS**：在任督顶部切换后，使用具备 `rendu` 角色的 Auth 账号登录。愿景图由 [Rust 后端](https://github.com/StephenYgg/rendu-service)存入 PostgreSQL，按账号隔离。两种模式不会自动迁移、双写或互相回退。SaaS 只管理愿景图，不读取 DSH 本地会话、工作区或产出；`rendu` Agent 工具始终操作本地 SQLite。
+- **SaaS**：在任督顶部切换后，使用具备 `rendu` 角色的 Auth 账号登录。愿景图由 [Rust 后端](https://github.com/StephenYgg/rendu-service)存入 PostgreSQL，按账号隔离。两种模式不会自动迁移、双写或互相回退。SaaS 只管理愿景图，不读取 DSH 本地会话、工作区或产出。
 
 本地模式不取代 DSH 本身的登录和访问控制。
 
 Desktop 在 SaaS 模式点「用 Auth 账号登录」，再点「在系统浏览器打开授权」。授权后返回任督，面板自动检查登录状态。Desktop 使用当前宿主的 `127.0.0.1` 回调端口；不把云端凭据交给系统浏览器。
+
+## Agent 工具
+
+`rendu` 工具默认 `mode: "local"`。在启用安全凭据存储的 macOS Desktop 中，明确指定 `mode: "saas"` 可使用已登录的云端账号，自动恢复授权并按需续期，不必打开任督面板。Web 宿主不共享浏览器的 SaaS 凭据给 Agent。
+
+- `list`（返回项目和根节点 ID）、`brief`（按节点 ID 查询宗旨及链路）；
+- `create_project`、`create_node`、`update_project`、`update_node`、`set_status`、`evaluate`、`delete_project`、`delete_node`。
+
+Agent 仅在用户明确要求时创建或删除项目/节点，更新进度到 100 表示完成待确认。SaaS 不支持本地会话、产出或派发功能；未登录、授权变化、网络故障、版本冲突均不回退本地或自动重放写入。
+
+例如 `{"action":"list","mode":"saas"}`，再按返回的节点 ID 执行 `{"action":"brief","mode":"saas","nodeId":"…"}`。
 
 ## 开发
 

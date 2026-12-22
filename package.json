@@ -23,7 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.host.json && tsc -p tsconfig.client.json && node -e \"require('node:fs').copyFileSync('build/rendu.js','client.js')\"",
     "typecheck": "tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "check": "npm run build && node scripts/check-model.mjs && node --test scripts/check-oidc.mjs scripts/check-desktop-grant-store.mjs"
+    "check": "npm run build && node scripts/check-model.mjs && node --test scripts/check-oidc.mjs scripts/check-desktop-grant-store.mjs scripts/check-cloud-tool.mjs"
   },
   "dependencies": {
     "jose": "6.2.18",
