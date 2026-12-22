@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import * as oauth from 'oauth4webapi'
 import { createRemoteJWKSet, customFetch, decodeJwt, jwtVerify } from 'jose'
 import { CloudError, verifyCloudIdentity } from './cloud.js'
+import type { DesktopGrantStore, StoredGrant } from './desktop-grant-store.js'
 
 export const ROUTE_PREFIX = '/api/rendu'
 export const CALLBACK_PATH = `${ROUTE_PREFIX}/oidc/callback`
@@ -159,6 +160,7 @@ interface Attempt extends Binding {
   result?: string
   verifyBrowser?: (signal: AbortSignal) => boolean
   desktopSignal?: AbortSignal
+  storedGeneration?: string
 }
 interface Binding { origin: string, dsh: string | undefined, desktop?: string }
 interface Grant extends Binding {
@@ -173,6 +175,7 @@ interface Grant extends Binding {
   inFlight?: Promise<void>
   blocked?: boolean
   desktopSignal?: AbortSignal
+  stored?: StoredGrant
 }
 type RouteAccess = { mode: 'local' } | { mode: 'saas', accessToken: string }
 export interface RenduPeer {
@@ -247,6 +250,7 @@ export function makeRenduAccess(listener: string, {
   revalidateBrowser = (_headers: IncomingMessage['headers'], _identity: string, _signal: AbortSignal): boolean => false,
   reportRenewal = (_stage: string) => {},
   preflight: checkNetwork = undefined as ((signal: AbortSignal) => Promise<void>) | undefined,
+  desktopStore = undefined as DesktopGrantStore | undefined,
 } = {}) {
   const preflight = checkNetwork ?? (refresh === defaultProvider.refresh ? checkRefreshNetwork : async (_signal: AbortSignal) => {})
   const attempts = new Map<string, Attempt>()
@@ -258,6 +262,56 @@ export function makeRenduAccess(listener: string, {
   function note(grant: Grant, stage: string) {
     if (grant.desktop) lastDesktopRenewal = { stage, at: now() }
     reportRenewal(stage)
+  }
+  const copyTokens = (tokens: AccessTokens): AccessTokens => ({ accessToken: tokens.accessToken, expiresAt: tokens.expiresAt,
+    ...(tokens.refreshToken && { refreshToken: tokens.refreshToken }) })
+  const storedSnapshot = (grant: Grant): StoredGrant => ({ generation: grant.stored!.generation, subject: grant.subject, nonce: grant.nonce,
+    tokens: copyTokens(grant.tokens), ...(grant.pending && { pending: copyTokens(grant.pending) }), ...(grant.blocked && { blocked: true }) })
+  async function persist(key: string, grant: Grant, value: StoredGrant | null) {
+    if (!grant.stored || !desktopStore) return true
+    try {
+      if (await desktopStore.compareAndSet(grant.stored, value)) {
+        if (value) grant.stored = value
+        return true
+      }
+      note(grant, 'storage-generation-changed')
+    } catch {
+      note(grant, 'storage-unavailable')
+    }
+    if (grants.get(key) === grant) grants.delete(key)
+    return false
+  }
+  // Rebind only after admission through the native Desktop credential. Never
+  // persist the ephemeral port, owner peer ID, connection ID or DSH cookie.
+  let syncChain: Promise<void> = Promise.resolve()
+  function desktopTransaction<T>(fn: () => Promise<T>) {
+    const work = syncChain.then(fn)
+    syncChain = work.then(() => {}, () => {})
+    return work
+  }
+  function syncDesktop(key: string, binding: Binding, signal: AbortSignal) {
+    return desktopTransaction(async () => {
+      if (!desktopStore || shutdown.signal.aborted || signal.aborted) return
+      if ([...grants].some(([otherKey, value]) => otherKey !== key && value.desktop && !value.desktopSignal?.aborted)) return
+      const existing = grants.get(key)
+      if (existing?.inFlight) return // It owns the local rotation; CAS protects disk.
+      const saved = await desktopStore.readVersion()
+      if (shutdown.signal.aborted || signal.aborted || grants.get(key) !== existing || existing?.inFlight) return
+      if (!saved.grant) { if (existing?.stored) grants.delete(key); return }
+      if (existing?.stored && JSON.stringify(existing.stored) === JSON.stringify(saved.grant)) return
+      const record = saved.grant
+      if ((record.blocked && record.tokens.expiresAt <= now()) ||
+          (record.tokens.expiresAt <= now() && !record.tokens.refreshToken && !(record.pending && record.pending.expiresAt > now()))) {
+        if (existing?.stored) grants.delete(key)
+        return
+      }
+      const restored: Grant = { ...binding, desktopSignal: signal, hardExpiresAt: Infinity,
+        subject: record.subject, nonce: record.nonce, tokens: copyTokens(record.tokens),
+        pending: record.pending && copyTokens(record.pending), blocked: record.blocked,
+        stored: record, connection: existing?.stored?.generation === record.generation ? existing.connection : random() }
+      grants.set(key, restored)
+      note(restored, 'restored')
+    })
   }
   const apiRequests = { local: 0, saas: 0 }
   const live = (grant: Grant) => !grant.desktopSignal?.aborted && grant.hardExpiresAt > now() && (grant.tokens.expiresAt > now() ||
@@ -307,13 +361,17 @@ export function makeRenduAccess(listener: string, {
         if (!valid()) return
         const token = grant.tokens.refreshToken!
         delete grant.tokens.refreshToken // Spend before I/O, even when the outcome is unknown.
+        if (grant.stored && !await persist(key, grant, storedSnapshot(grant))) return
+        if (!valid()) return
         try {
           const candidate = await refresh(token, grant.subject, grant.nonce, AbortSignal.any([shutdown.signal, AbortSignal.timeout(20_000)]))
           if (!valid()) return
           grant.pending = candidate
+          if (grant.stored && !await persist(key, grant, storedSnapshot(grant))) return
         } catch (error) {
           if (valid()) {
             grant.blocked = true
+            if (grant.stored) await persist(key, grant, storedSnapshot(grant))
             note(grant, error instanceof oauth.ResponseBodyError ? 'refresh-rejected' : 'refresh-failed')
           }
           return
@@ -323,6 +381,7 @@ export function makeRenduAccess(listener: string, {
       if (candidate.expiresAt <= now()) {
         delete grant.pending
         grant.blocked = true
+        if (grant.stored) await persist(key, grant, storedSnapshot(grant))
         return
       }
       try {
@@ -331,17 +390,20 @@ export function makeRenduAccess(listener: string, {
         delete grant.pending
         if (subject !== grant.subject) {
           note(grant, 'subject-mismatch')
-          grants.delete(key)
+          await persist(key, grant, null)
+          if (grants.get(key) === grant) grants.delete(key)
           return
         }
         grant.tokens = candidate
+        if (grant.stored && !await persist(key, grant, storedSnapshot(grant))) return
         delete grant.retryRefreshAt
         note(grant, candidate.refreshToken ? 'refresh-ok' : 'refresh-no-replacement')
       } catch (error) {
         if (!valid()) return
         if (error instanceof CloudError && error.status === 401) {
           note(grant, 'identity-rejected')
-          grants.delete(key)
+          await persist(key, grant, null)
+          if (grants.get(key) === grant) grants.delete(key)
         } else {
           note(grant, 'identity-unavailable')
           grant.retryVerifyAt = now() + 5000 // Retry verification only, never the token exchange.
@@ -447,10 +509,24 @@ export function makeRenduAccess(listener: string, {
         const desktopKey = attempt.desktop ? `desktop:${attempt.desktop}` : undefined
         const previous = desktopKey ?? (sessionKey && same(current(sessionKey), attempt) ? sessionKey : undefined)
         if (!(previous && grants.has(previous)) && grants.size >= 128) return complete('busy')
-        if (previous) grants.delete(previous)
         const grantKey = desktopKey ?? random()
-        grants.set(grantKey, { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop,
-          hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: attempt.desktopSignal })
+        const grant: Grant = { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop,
+          hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: attempt.desktopSignal }
+        if (desktopKey && desktopStore) {
+          const saved = await desktopTransaction(async () => {
+            if (shutdown.signal.aborted || attempt.desktopSignal?.aborted || (key && attempts.get(key)) !== attempt) return false
+            grant.stored = { generation: random(), subject: result.subject, nonce: attempt.nonce, tokens: copyTokens(tokens) }
+            if (!await desktopStore.compareGeneration(attempt.storedGeneration, tokens.refreshToken ? grant.stored : null)) return false
+            if (!tokens.refreshToken) delete grant.stored
+            if (shutdown.signal.aborted || attempt.desktopSignal?.aborted) return false
+            grants.set(grantKey, grant)
+            return true
+          })
+          if (!saved) return complete('failed')
+        } else {
+          if (previous) grants.delete(previous)
+          grants.set(grantKey, grant)
+        }
         if (desktopKey) lastDesktopRenewal = { stage: tokens.refreshToken ? 'signed-in-refreshable' : 'signed-in-no-refresh-token', at: now() }
         complete('ok', desktopKey ? [] : [setCookie(origin, 'session', grantKey, age), setCookie(origin, 'attempt', '', 0)])
       } catch { complete('failed') } finally {
@@ -472,12 +548,16 @@ export function makeRenduAccess(listener: string, {
     }
     const mode = req.headers['x-dsh-rendu-mode']
     if (mode !== 'local' && mode !== 'saas') return sendJson(res, 400, { error: 'rendu-mode' })
+    if (mode === 'saas' && native && sessionKey && desktopStore) {
+      try { await syncDesktop(sessionKey, binding, peer.signal) }
+      catch { return sendJson(res, 503, { error: '任督本地安全凭据暂不可用，请稍后重试。' }) }
+    }
     const grant = mode === 'saas' ? session() : undefined
     const matched = grant && req.headers['x-dsh-rendu-connection'] === grant.connection ? grant : undefined
     if (action === 'oidc/status' && req.method === 'GET') {
       const attempt = native ? [...attempts.values()].find(value => value.expiresAt > now() && same(value, binding)) : undefined
       return sendJson(res, 200, { authenticated: !!grant, saasAvailable, ...(grant ? { connection: grant.connection } : {}),
-        ...(native && { renewalVersion: 2, renewal: lastDesktopRenewal, refreshable: !!(grant?.tokens.refreshToken || grant?.pending || grant?.inFlight) }),
+        ...(native && { renewalVersion: 3, renewal: lastDesktopRenewal, refreshable: !!(grant?.tokens.refreshToken || grant?.pending || grant?.inFlight), persistent: !!desktopStore }),
         ...(attempt?.result && { authResult: attempt.result }),
         ...(attempt && !attempt.result && { authPendingMs: attempt.expiresAt - now() }) })
     }
@@ -485,7 +565,17 @@ export function makeRenduAccess(listener: string, {
       if (!sessionKey || !matched) return sendJson(res, 401, { error: 'rendu-login' })
       cancel()
       if (native) for (const [key, value] of attempts) if (same(value, binding)) attempts.delete(key)
-      grants.delete(sessionKey)
+      if (native && desktopStore && matched.stored) {
+        try {
+          if (!await desktopTransaction(async () => {
+            if (grants.get(sessionKey) !== matched) return false
+            if (!await desktopStore.compareGeneration(matched.stored?.generation, null)) return false
+            grants.delete(sessionKey)
+            return true
+          })) return sendJson(res, 409, { error: '登录状态已变化，请刷新后重试。' })
+        } catch { return sendJson(res, 503, { error: '无法清除安全凭据，请稍后重试退出。' }) }
+      }
+      if (grants.get(sessionKey) === matched) grants.delete(sessionKey)
       return send(res, 204, { 'Set-Cookie': [setCookie(origin, 'session', '', 0), setCookie(origin, 'attempt', '', 0)] })
     }
     if (action === 'oidc/start' && req.method === 'POST' && mode === 'saas') {
@@ -500,7 +590,14 @@ export function makeRenduAccess(listener: string, {
       const attempt: Attempt = { ...binding, state: random(), nonce: random(), verifier: random(), ticket, expiresAt: now() + ATTEMPT_MS, claimed: false,
         ...(native && { desktopSignal: peer.signal }),
         ...(origin !== PUBLIC_ORIGIN && !native && browser && { verifyBrowser: signal => revalidateBrowser(headers, browser, signal) }) }
-      attempts.set(key, attempt)
+      if (native && desktopStore) {
+        try { await desktopTransaction(async () => {
+          attempt.storedGeneration = (await desktopStore.readVersion()).generation
+          for (const [key, value] of attempts) if (same(value, binding)) attempts.delete(key)
+          attempts.set(key, attempt)
+        }) }
+        catch { return sendJson(res, 503, { error: '无法读取本地安全凭据，请稍后重试。' }) }
+      } else attempts.set(key, attempt)
       if (ticket) return sendJson(res, 200, { launchUrl: `${origin}${DESKTOP_START}?ticket=${ticket}`, authPendingMs: ATTEMPT_MS })
       return send(res, 200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': setCookie(origin, 'attempt', key, ATTEMPT_MS / 1000) }, JSON.stringify({ url: authorizationUrl(attempt) }))
     }
@@ -526,9 +623,15 @@ export function makeRenduAccess(listener: string, {
   return {
     handle,
     maintain,
-    renewalStatus() {
+    async renewalStatus() {
       const grant = [...grants.values()].find(value => value.desktop && live(value))
-      return { renewalVersion: 2, desktop: nativeListener, authenticated: !!grant,
+      let saved = false, storageAvailable = !!desktopStore
+      if (desktopStore) {
+        try { saved = !!(await desktopStore.readVersion()).grant }
+        catch { storageAvailable = false }
+      }
+      return { renewalVersion: 3, desktop: nativeListener, persistent: !!desktopStore, authenticated: !!grant,
+        saved, storageAvailable,
         refreshable: !!(grant?.tokens.refreshToken || grant?.pending || grant?.inFlight),
         renewal: lastDesktopRenewal ?? null }
     },

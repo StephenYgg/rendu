@@ -36,4 +36,4 @@ SaaS 使用和 TodoLedger 相同的 Rauthy 身份站，以及独立客户端 `re
 5. 要使用和 TodoLedger 相同的普通用户登录页，在 AuthService 的 Rauthy 配置中把 `rendu` 同时加入 `AUTH_CONSENT_CLIENTS` 和 `AUTH_CONSENT_PORTAL_CLIENTS`，保留已有客户端。任督仍从 OIDC 授权端点发起；身份站先验证请求，再跳转至 `/login` 并保留原授权事务，不直接链接裸 `/login` 或管理后台。
 6. 应用插件后刷新原 DSH 页面。默认本地模式应直接打开现有愿景图；切换到 SaaS，点「用 Auth 账号登录」。确认两个 Auth 账号看到各自的数据；退出 SaaS 后，仍可切回本地。现有 DSH 登录和 TodoLedger 不受影响。
 
-SaaS 凭据只保存在当前 Host 内存中，不写盘、不交给浏览器。身份站签发 refresh token 时，Desktop Host 在原生认证有效期间主动维持续期，即使面板关闭也不受本地 12 小时上限限制；Web 仍由已认证业务请求按需续期，最长 12 小时。实际有效期受身份站策略约束；状态查询不触发续期。未签发 refresh token 时仍沿用原来的最长 15 分钟（且不超过初始 token 的有效期）。退出或 Host 重启后需重新登录。本地与 SaaS 使用独立的并发额度，云端故障不会占用本地处理槽。SaaS 写入按 PostgreSQL 版本比较，冲突提示刷新，不自动重放。
+SaaS 凭据不交给浏览器。在 macOS Desktop 且 DSH Credentials 服务可用时，带 refresh token 的授权以 AES-256-GCM 加密存入凭据记录，密钥由 macOS Keychain 保存；重启后首次打开任督 SaaS 面板自动恢复，并在有效原生认证期间主动续期。令牌轮换前持久化消耗标记，成功后原子保存替换凭据；不重放结果未知的刷新请求。退出登录清除保存的授权；Keychain 不可用时不降级为明文。其他环境仍使用 Host 内存；Web 按需续期最长 12 小时。实际有效期受身份站策略约束；状态查询不换码。未签发 refresh token 时仍沿用最长 15 分钟。凭据加密保护静态文件，不是隔离同一 OS 用户进程的安全边界。本地与 SaaS 使用独立并发额度，云端故障不会占用本地处理槽；云端写入按 PostgreSQL 版本比较，冲突提示刷新，不自动重放。
