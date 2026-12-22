@@ -450,7 +450,7 @@ test('Desktop hands off to the dynamic loopback callback and binds the grant to 
   await access.maintain()
   assert.equal(refreshes, 1, 'Host renews without a panel request')
   assert.equal((await status()).renewal.stage, 'refresh-ok')
-  assert.equal((await status()).renewalVersion, 2)
+  assert.equal((await status()).renewalVersion, 3)
   assert.equal((await status()).refreshable, true)
   time += 13 * 60 * 60_000
   await access.maintain()
@@ -466,6 +466,88 @@ test('Desktop hands off to the dynamic loopback callback and binds the grant to 
   assert.equal((await invoke(access, 'oidc/callback', revoked)).headers.Location, DESKTOP_DONE)
   assert.equal(exchanges, 2)
   access.dispose()
+})
+
+test('Desktop login survives replacement Host and port; logout is durable', async t => {
+  let grant, generation, time = Date.now(), exchanges = 0, refreshes = 0
+  let releaseRotation, rotationStarted
+  const rotationEntered = new Promise(resolve => { rotationStarted = resolve })
+  const rotationGate = new Promise(resolve => { releaseRotation = resolve })
+  const store = {
+    async readVersion() { return { generation, grant: structuredClone(grant) } },
+    async compareGeneration(expected, next) {
+      if (generation !== expected) return false
+      grant = next ? structuredClone(next) : undefined
+      generation = next?.generation ?? `logout-${time}`
+      return true
+    },
+    async compareAndSet(expected, next) {
+      if (JSON.stringify(expected) !== JSON.stringify(grant)) return false
+      return this.compareGeneration(expected?.generation, next)
+    },
+  }
+  function host(port) {
+    const origin = `http://127.0.0.1:${port}`
+    const nativePeer = { ...peer, id: `native-${port}`, signal: new AbortController().signal }
+    const credential = `dsh-desktop-session=${'d'.repeat(43)}`
+    const access = makeAccess(origin, { desktop: true, desktopStore: store, now: () => time, verifyIdentity,
+      exchange: async () => { exchanges++; return { ...grantResult(time + 60_000), refreshToken: 'first-refresh' } },
+      refresh: async token => {
+        assert.equal(token, 'first-refresh'); refreshes++
+        assert.equal(grant.tokens.refreshToken, undefined, 'persist spent marker before network')
+        rotationStarted()
+        await rotationGate
+        return { accessToken: 'rotated', refreshToken: 'next-refresh', expiresAt: time + 60_000 }
+      },
+    })
+    t.after(() => access.dispose())
+    const call = (action, options = {}) => {
+      const request = req(action, { origin, cookies: credential, ...options })
+      delete request.headers.origin
+      return invoke(access, action, { ...request, peer: nativePeer })
+    }
+    const status = async () => JSON.parse((await call('oidc/status')).body)
+    const login = async () => {
+      const started = await call('oidc/start', { method: 'POST' })
+      const launch = new URL(JSON.parse(started.body).launchUrl)
+      const opened = await invoke(access, 'oidc/desktop/start', req('oidc/desktop/start', { origin, admitted: false, query: launch.search }))
+      const authorization = new URL(opened.headers.Location)
+      const query = '?' + new URLSearchParams({ state: authorization.searchParams.get('state'), iss: issuer, code: 'test' })
+      await invoke(access, 'oidc/callback', req('oidc/callback', { origin, query, cookies: cookie(opened), admitted: false }))
+    }
+    return { access, call, status, login, origin }
+  }
+  const first = host(49871)
+  await first.login()
+  assert.equal((await first.status()).authenticated, true)
+  assert.equal(grant.tokens.refreshToken, 'first-refresh')
+  first.access.dispose()
+  time += 61_000
+  const second = host(49872)
+  const concurrent = host(49874)
+  assert.equal(JSON.parse((await invoke(second.access, 'oidc/status', req('oidc/status', { origin: second.origin }))).body).authenticated, false)
+  const restored = await second.status()
+  assert.equal(restored.authenticated, true)
+  assert.equal(restored.renewal.stage, 'restored')
+  assert.equal(refreshes, 0, 'status does not rotate')
+  const otherStatus = await concurrent.status()
+  const rotation = second.call('state', { generation: restored.connection })
+  await rotationEntered
+  const competing = await concurrent.call('state', { generation: otherStatus.connection })
+  assert.equal(competing.next, undefined, 'another Host must not use a spent refresh token')
+  assert.equal(refreshes, 1)
+  releaseRotation()
+  const result = await rotation
+  assert.equal(result.next.accessToken, 'rotated')
+  assert.equal(grant.tokens.refreshToken, 'next-refresh')
+  assert.equal(refreshes, 1)
+  assert.equal(exchanges, 1)
+  assert.equal((await concurrent.status()).authenticated, true, 'other Host can adopt the committed replacement')
+  assert.equal((await second.call('oidc/logout', { method: 'POST', generation: restored.connection })).status, 204)
+  second.access.dispose()
+  assert.equal((await host(49873).status()).authenticated, false)
+  assert.equal((await concurrent.status()).authenticated, false, 'logout propagates to another Host')
+  assert.equal(grant, undefined)
 })
 
 test('concurrent model catalog reads share one provider lookup and reuse the cached result', async () => {

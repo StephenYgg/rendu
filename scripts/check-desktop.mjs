@@ -28,6 +28,7 @@ try {
   await add(WebServer, { host: '127.0.0.1', port: 0 })
   await add(await load('dsh-client-connection'))
   await add(await load('dsh-host-authentication-desktop'), { readSecret: () => secret })
+  await add((await load('dsh-credentials-local')).default, { path: join(scratch, 'credentials.yaml'), watch: false })
   await add(ctx => {
     ctx.provide('profileContext', { name: 'desktop' })
     ctx.provide('tools', { register: () => () => {} })
@@ -48,7 +49,7 @@ try {
   assert.deepEqual((await local.json()).projects, [])
   const state = await rpc('oidc/status', 'saas')
   assert.equal(state.status, 200)
-  assert.deepEqual(await state.json(), { authenticated: false, saasAvailable: true, renewalVersion: 2, refreshable: false })
+  assert.deepEqual(await state.json(), { authenticated: false, saasAvailable: true, renewalVersion: 3, refreshable: false, persistent: process.platform === 'darwin' })
   assert.equal((await rpc('state', 'saas')).status, 401)
 
   const start = await rpc('oidc/start', 'saas', { method: 'POST' })

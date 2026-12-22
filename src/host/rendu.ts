@@ -12,6 +12,7 @@ import { associateProduced, importSessionHistory, producedFromText, producedFrom
 import { RenduStore } from './store.js'
 import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeRenduAccess, ROUTE_PREFIX, sendJson, type RenduPeer } from './oidc.js'
 import { cloud, CloudError } from './cloud.js'
+import { createDesktopGrantStore, type DesktopGrantCredentials } from './desktop-grant-store.js'
 
 export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController', 'llm']
 export { ROUTE_PREFIX }
@@ -31,12 +32,14 @@ export function apply(ctx: RenduContext): void {
     const modernAuth = ctx.get('connection.authentication') as RenduContext['connection']['authentication']
     const legacyAdmission = ctx.connection.admit?.bind(ctx.connection)
     const desktop = !!modernAuth && process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
+    const credentials = desktop && process.platform === 'darwin' ? ctx.get('credentials') as DesktopGrantCredentials | undefined : undefined
     const browserIdentity = (peer: RenduPeer) => {
       const hub = ctx.get('deviceHub') as { lookup(peer: RenduPeer): { id: string } | undefined } | undefined
       return hub?.lookup(peer)?.id ?? (!modernAuth && peer === ctx.connection.browserPeer ? peer.id : undefined)
     }
     const access = makeRenduAccess(ctx.webServer.getOrigin(), {
       desktop, browserIdentity,
+      desktopStore: credentials && createDesktopGrantStore(credentials, profile?.name),
       reportRenewal(stage) { if (stage !== 'refresh-ok') ctx.logger?.warn?.(`Rendu SaaS renewal: ${stage}`) },
       revalidateBrowser(headers, identity, signal) {
         const admitted = modernAuth ? modernAuth.authenticate({ headers, signal }) : legacyAdmission?.({ headers })
