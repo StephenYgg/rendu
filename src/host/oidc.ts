@@ -257,6 +257,13 @@ export function makeRenduAccess(listener: string, {
   const grants = new Map<string, Grant>()
   const nativeListener = desktop && /^http:\/\/127\.0\.0\.1:[1-9]\d*$/.test(listener)
   const shutdown = new AbortController()
+  // Only the private Desktop transport and trusted local Host tools may use
+  // this slot. It is not a Web cookie, peer identity or caller-controlled key.
+  const persistentDesktop = nativeListener && !!desktopStore
+  const desktopOwner = 'rendu-desktop-owner'
+  const desktopBinding: Binding = { origin: listener, dsh: undefined, desktop: desktopOwner }
+  const desktopKey = `desktop:${desktopOwner}`
+  let nativePeer: RenduPeer | undefined
   let callbacks = 0
   let lastDesktopRenewal: { stage: string, at: number } | undefined
   function note(grant: Grant, stage: string) {
@@ -412,6 +419,41 @@ export function makeRenduAccess(listener: string, {
     })
     return grant.inFlight = job.finally(() => { delete grant.inFlight })
   }
+  async function withDesktopGrant<T>(operation: (token: string, assertCurrent: () => Promise<void>) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!persistentDesktop || !desktopStore) throw new CloudError(403, 'SaaS Agent 操作仅支持启用安全凭据存储的 Desktop；请先在任督面板登录。')
+    const cancelled = () => shutdown.signal.aborted || signal?.aborted
+    if (cancelled()) throw new CloudError(409, '操作已取消。')
+    if (apiRequests.saas >= 16) throw new CloudError(429, 'rendu-busy')
+    apiRequests.saas += 1
+    try {
+      try { await syncDesktop(desktopKey, desktopBinding, shutdown.signal) }
+      catch { throw new CloudError(503, '任督本地安全凭据暂不可用，请稍后重试。') }
+      const grant = current(desktopKey)
+      if (!grant) throw new CloudError(401, '请先在任督 SaaS 面板登录。')
+      const assertCurrent = async () => {
+        if (cancelled()) throw new CloudError(409, '操作已取消。')
+        if (current(desktopKey) !== grant) throw new CloudError(409, '任督登录状态已变化，请重新确认目标账号。')
+        try {
+          const saved = await desktopStore.readVersion()
+          if (grant.stored ? saved.generation !== grant.stored.generation : !!saved.grant) {
+            throw new CloudError(409, '任督登录状态已变化，请重新确认目标账号。')
+          }
+        } catch (error) {
+          if (error instanceof CloudError) throw error
+          throw new CloudError(503, '任督本地安全凭据暂不可用，请稍后重试。')
+        }
+        if (cancelled() || current(desktopKey) !== grant) throw new CloudError(409, '任督登录状态已变化或操作已取消。')
+      }
+      const renewal = renew(desktopKey, grant)
+      if (renewal) await renewal
+      await assertCurrent()
+      if (grant.tokens.expiresAt <= now()) throw new CloudError(grant.tokens.refreshToken || grant.pending ? 503 : 401,
+        grant.tokens.refreshToken || grant.pending ? '云端续期暂时不可用，将自动重试。' : '请在任督 SaaS 面板重新登录。')
+      const value = await operation(grant.tokens.accessToken, assertCurrent)
+      await assertCurrent()
+      return value
+    } finally { apiRequests.saas -= 1 }
+  }
   const authorizationUrl = ({ origin, state, nonce, verifier }: Attempt) => {
     const url = new URL(as.authorization_endpoint!)
     url.search = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: `${origin}${CALLBACK_PATH}`, response_type: 'code',
@@ -427,10 +469,10 @@ export function makeRenduAccess(listener: string, {
     const saasAvailable = origin === PUBLIC_ORIGIN || origin === LOOPBACK_ORIGIN || native
     const dsh = origin === PUBLIC_ORIGIN ? readCookie(req, 'dsh_session', DSH_COOKIE) : undefined
     const browser = peer && browserIdentity(peer)
-    const binding: Binding = { origin, dsh: dsh ? digest(dsh) : browser, ...(native && { desktop: peer.id }) }
+    const binding: Binding = native && persistentDesktop ? desktopBinding : { origin, dsh: dsh ? digest(dsh) : browser, ...(native && { desktop: peer.id }) }
     if (origin === PUBLIC_ORIGIN && !dsh) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
     const attemptKey = readCookie(req, cookie(origin, 'attempt'))
-    const sessionKey = native ? `desktop:${peer.id}` : readCookie(req, cookie(origin, 'session'))
+    const sessionKey = native ? `desktop:${binding.desktop}` : readCookie(req, cookie(origin, 'session'))
     const session = () => {
       const grant = current(sessionKey)
       return same(grant, binding) ? grant : undefined
@@ -511,7 +553,7 @@ export function makeRenduAccess(listener: string, {
         if (!(previous && grants.has(previous)) && grants.size >= 128) return complete('busy')
         const grantKey = desktopKey ?? random()
         const grant: Grant = { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop,
-          hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: attempt.desktopSignal }
+          hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: persistentDesktop && attempt.desktop ? shutdown.signal : attempt.desktopSignal }
         if (desktopKey && desktopStore) {
           const saved = await desktopTransaction(async () => {
             if (shutdown.signal.aborted || attempt.desktopSignal?.aborted || (key && attempts.get(key)) !== attempt) return false
@@ -548,8 +590,12 @@ export function makeRenduAccess(listener: string, {
     }
     const mode = req.headers['x-dsh-rendu-mode']
     if (mode !== 'local' && mode !== 'saas') return sendJson(res, 400, { error: 'rendu-mode' })
+    if (mode === 'saas' && native && persistentDesktop) {
+      if (nativePeer && !nativePeer.signal.aborted && nativePeer.id !== peer.id) return sendJson(res, 401, { error: 'rendu-login' })
+      nativePeer = peer
+    }
     if (mode === 'saas' && native && sessionKey && desktopStore) {
-      try { await syncDesktop(sessionKey, binding, peer.signal) }
+      try { await syncDesktop(sessionKey, binding, shutdown.signal) }
       catch { return sendJson(res, 503, { error: '任督本地安全凭据暂不可用，请稍后重试。' }) }
     }
     const grant = mode === 'saas' ? session() : undefined
@@ -623,6 +669,7 @@ export function makeRenduAccess(listener: string, {
   return {
     handle,
     maintain,
+    withDesktopGrant,
     async renewalStatus() {
       const grant = [...grants.values()].find(value => value.desktop && live(value))
       let saved = false, storageAvailable = !!desktopStore

@@ -526,24 +526,39 @@ test('Desktop login survives replacement Host and port; logout is durable', asyn
   const second = host(49872)
   const concurrent = host(49874)
   assert.equal(JSON.parse((await invoke(second.access, 'oidc/status', req('oidc/status', { origin: second.origin }))).body).authenticated, false)
+  // Agent can restore the same Desktop grant before the user opens the panel.
+  const agentRead = second.access.withDesktopGrant(async (token, assertCurrent) => {
+    await assertCurrent()
+    return { token }
+  })
+  await rotationEntered
+  await assert.rejects(concurrent.access.withDesktopGrant(async () => 'must not run'), { status: 401 })
+  assert.equal(refreshes, 1, 'another Host cannot spend the reserved refresh token')
+  releaseRotation()
+  assert.equal((await agentRead).token, 'rotated')
   const restored = await second.status()
   assert.equal(restored.authenticated, true)
-  assert.equal(restored.renewal.stage, 'restored')
-  assert.equal(refreshes, 0, 'status does not rotate')
+  assert.equal(restored.renewal.stage, 'refresh-ok')
+  assert.equal(refreshes, 1, 'Agent restores and rotates before panel opens')
   const otherStatus = await concurrent.status()
-  const rotation = second.call('state', { generation: restored.connection })
-  await rotationEntered
-  const competing = await concurrent.call('state', { generation: otherStatus.connection })
-  assert.equal(competing.next, undefined, 'another Host must not use a spent refresh token')
-  assert.equal(refreshes, 1)
-  releaseRotation()
-  const result = await rotation
+  const result = await second.call('state', { generation: restored.connection })
   assert.equal(result.next.accessToken, 'rotated')
   assert.equal(grant.tokens.refreshToken, 'next-refresh')
   assert.equal(refreshes, 1)
   assert.equal(exchanges, 1)
   assert.equal((await concurrent.status()).authenticated, true, 'other Host can adopt the committed replacement')
+  const forbidden = makeAccess(local, { desktopStore: store, verifyIdentity })
+  t.after(() => forbidden.dispose())
+  await assert.rejects(forbidden.withDesktopGrant(async () => 'must not run'), { status: 403 })
+  let assertCurrent
+  const pendingOperation = second.access.withDesktopGrant(async (_token, check) => {
+    assertCurrent = check
+    return 'ok'
+  })
+  assert.equal(await pendingOperation, 'ok')
   assert.equal((await second.call('oidc/logout', { method: 'POST', generation: restored.connection })).status, 204)
+  await assert.rejects(assertCurrent(), { status: 409 })
+  await assert.rejects(second.access.withDesktopGrant(async () => 'must not run'), { status: 401 })
   second.access.dispose()
   assert.equal((await host(49873).status()).authenticated, false)
   assert.equal((await concurrent.status()).authenticated, false, 'logout propagates to another Host')

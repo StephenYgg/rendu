@@ -1,4 +1,4 @@
-import { normalizeState, reduce, snapshot } from './model.js'
+import { brief, normalizeState, reduce, snapshot } from './model.js'
 
 const BASE = 'https://apis.stephenyang.site/rendu/api/v1/'
 const MAX_STATE_BYTES = 1_048_576
@@ -106,7 +106,17 @@ export function createCloud(fetchRequest = fetch) {
     async snapshot(token: string) {
       return snapshot((await load(token)).graph)
     },
-    async mutate(token: string, command: Record<string, unknown>) {
+    async list(token: string) {
+      const { graph } = await load(token)
+      const roots = new Map(Object.values(graph.nodes).filter(node => node.parentId === null).map(node => [node.projectId, node.id]))
+      return snapshot(graph).projects.map(project => ({ ...project, rootId: roots.get(project.id) }))
+    },
+    async brief(token: string, nodeId: string) {
+      const { graph } = await load(token)
+      const text = brief(graph, nodeId)
+      return { text, nodeId, projectId: graph.nodes[nodeId]!.projectId }
+    },
+    async mutate(token: string, command: Record<string, unknown>, assertCurrent?: () => Promise<void>) {
       if (['dispatch', 'import_legacy', 'link_session', 'unlink_session', 'add_output'].includes(String(command.action))) {
         throw new CloudError(400, '此操作只在任督本地模式可用。')
       }
@@ -115,6 +125,19 @@ export function createCloud(fetchRequest = fetch) {
       cloudGraph(state)
       const body = JSON.stringify({ revision, state })
       if (Buffer.byteLength(body) > MAX_STATE_BYTES) throw failure(413)
+      // Resolve the affected IDs/status without a second potentially stale read,
+      // even if the node is outside the active project or has been deleted.
+      const nodeId = typeof result.nodeId === 'string' ? result.nodeId : typeof result.rootId === 'string' ? result.rootId : undefined
+      const node = nodeId ? state.nodes[nodeId] : undefined
+      const projectId = node?.projectId ?? (nodeId ? graph.nodes[nodeId]?.projectId : undefined)
+      if (projectId) result.projectId = projectId
+      if (node) {
+        result.status = node.status
+        result.progress = node.progress
+      }
+      // The desktop grant may have changed while GET was in flight. Never issue
+      // a write after that grant is invalidated, and never retry a conflict.
+      if (assertCurrent) await assertCurrent()
       // Compare-and-swap: never reapply a stale command automatically.
       await request('state', token, { method: 'PUT', headers: { 'content-type': 'application/json' }, body })
       return { snapshot: snapshot(state), result }
