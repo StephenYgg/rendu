@@ -28,7 +28,7 @@ export function apply(ctx: RenduContext): void {
   ctx.effect(() => {
     let disposed = false
     const profile = ctx.get('profileContext') as { name?: string } | undefined
-    const modernAuth = ctx.connection.authentication
+    const modernAuth = ctx.get('connection.authentication') as RenduContext['connection']['authentication']
     const legacyAdmission = ctx.connection.admit?.bind(ctx.connection)
     const desktop = !!modernAuth && process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
     const browserIdentity = (peer: RenduPeer) => {
