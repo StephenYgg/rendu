@@ -13,7 +13,7 @@ import { RenduStore } from './store.js'
 import { CALLBACK_PATH, DESKTOP_DONE, DESKTOP_START, makeRenduAccess, ROUTE_PREFIX, sendJson, type RenduPeer } from './oidc.js'
 import { cloud, CloudError } from './cloud.js'
 
-export const inject = ['webServer', 'connection', 'connection.authentication', 'tools', 'systemPrompt', 'sessionController', 'llm']
+export const inject = ['webServer', 'connection', 'tools', 'systemPrompt', 'sessionController', 'llm']
 export { ROUTE_PREFIX }
 
 const PROMPT = [
@@ -28,33 +28,43 @@ export function apply(ctx: RenduContext): void {
   ctx.effect(() => {
     let disposed = false
     const profile = ctx.get('profileContext') as { name?: string } | undefined
-    const desktop = process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
+    const modernAuth = ctx.connection.authentication
+    const legacyAdmission = ctx.connection.admit?.bind(ctx.connection)
+    const desktop = !!modernAuth && process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
     const browserIdentity = (peer: RenduPeer) => {
       const hub = ctx.get('deviceHub') as { lookup(peer: RenduPeer): { id: string } | undefined } | undefined
-      return hub?.lookup(peer)?.id
+      return hub?.lookup(peer)?.id ?? (!modernAuth && peer === ctx.connection.browserPeer ? peer.id : undefined)
     }
     const access = makeRenduAccess(ctx.webServer.getOrigin(), {
       desktop, browserIdentity,
       reportRenewal(stage) { if (stage !== 'refresh-ok') ctx.logger?.warn?.(`Rendu SaaS renewal: ${stage}`) },
       revalidateBrowser(headers, identity, signal) {
-        const { peer } = ctx.connection.authentication.authenticate({ headers, signal }) as { peer?: RenduPeer }
+        const admitted = modernAuth ? modernAuth.authenticate({ headers, signal }) : legacyAdmission?.({ headers })
+        const peer = admitted && 'peer' in admitted ? admitted.peer : undefined
         return peer?.principal.kind === 'owner' && !peer.signal.aborted && browserIdentity(peer) === identity
       },
     })
     // Only the exact browser navigation paths have their own proof (an OAuth
     // transaction or one-time launch ticket). All application APIs stay protected.
-    const disposeNavigation = ctx.on('webserver/request', async (req, res, next) => {
+    const disposeNavigation = modernAuth ? ctx.on('webserver/request', async (req, res, next) => {
       const path = req.url?.split('?')[0]
       if (path === CALLBACK_PATH || (desktop && (path === DESKTOP_START || path === DESKTOP_DONE))) {
         return access.handle(req, res, path.slice(ROUTE_PREFIX.length + 1), undefined, async () => {})
       }
       return next()
+    }) : ctx.webServer.register({
+      kind: 'exact', path: CALLBACK_PATH,
+      handler: (req, res) => access.handle(req, res, 'oidc/callback', undefined, async () => {}),
     })
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
       auth: 'required',
       async handler(req, res, peer) {
+        if (!modernAuth) {
+          const admission = legacyAdmission?.(req)
+          peer = admission && 'peer' in admission && admission.peer === ctx.connection.browserPeer ? admission.peer : undefined
+        }
         if (peer?.principal.kind !== 'owner' || peer.signal.aborted) return sendJson(res, 403, { error: 'rendu-dsh-auth' })
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         if (url.pathname !== ROUTE_PREFIX && !url.pathname.startsWith(`${ROUTE_PREFIX}/`)) {
@@ -167,11 +177,13 @@ interface RenduContext {
   get(name: string): unknown
   webServer: {
     getOrigin(): string
-    register(route: { kind: 'prefix', path: string, auth: 'required', handler: (req: IncomingMessage, res: ServerResponse, peer?: RenduPeer) => void | Promise<void> }): () => void
+    register(route: { kind: 'prefix' | 'exact', path: string, auth?: 'required', handler: (req: IncomingMessage, res: ServerResponse, peer?: RenduPeer) => void | Promise<void> }): () => void
   }
   connection: {
     allowsRemoteAuthorities: boolean
-    authentication: { authenticate(request: { headers: IncomingMessage['headers'], signal: AbortSignal }): { peer?: RenduPeer } | { rejection: number } }
+    authentication?: { authenticate(request: { headers: IncomingMessage['headers'], signal: AbortSignal }): { peer?: RenduPeer } | { rejection: number } }
+    browserPeer?: RenduPeer
+    admit?(request: { headers: IncomingMessage['headers'] }): { peer: RenduPeer } | { rejection: number }
   }
   tools: { register(definition: unknown): () => void }
   systemPrompt: { section(section: { name: string, order: number, interpolate?: boolean, text: string }): () => void }
