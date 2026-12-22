@@ -34,7 +34,7 @@ const as: oauth.AuthorizationServer = {
 const client = { client_id: CLIENT_ID }
 
 async function boundedFetch(url: string, init: RequestInit, limit = 65536): Promise<Response> {
-  const timeout = AbortSignal.timeout(4000)
+  const timeout = AbortSignal.timeout(url === as.token_endpoint ? 15_000 : 4000)
   const response = await fetch(url, {
     ...init, redirect: 'error', signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
   })
@@ -93,23 +93,34 @@ export function makeProvider(fetchRequest = boundedFetch) {
     if (!id.role) return { kind: 'role' } as const
     const access = accessTokens(tokens, started)
     return { kind: 'ok', subject: id.subject, ...access,
-      expiresAt: access.refreshToken ? access.expiresAt : Math.min(id.expiresAt, access.expiresAt) } as const
+      expiresAt: Math.min(id.expiresAt, access.expiresAt) } as const
   }
   async function refresh(token: string, subject: string, nonce: string, signal: AbortSignal): Promise<AccessTokens> {
     const started = Date.now()
     const response = await oauth.refreshTokenGrantRequest(as, client, oauth.None(), token, { signal, [oauth.customFetch]: fetchRequest })
     const tokens = await oauth.processRefreshTokenResponse(as, client, response)
+    const access = accessTokens(tokens, started)
     if (tokens.id_token !== undefined) {
       const id = await verifyId(tokens.id_token, nonce, false)
       if (id.subject !== subject || !id.role) throw new Error('invalid refreshed identity')
+      access.expiresAt = Math.min(id.expiresAt, access.expiresAt)
     }
     // Rauthy rotates refresh tokens. Never reuse the submitted token after the response or an unknown outcome.
-    return accessTokens(tokens, started)
+    return access
   }
   return Object.assign(exchange, { refresh })
 }
 
 const defaultProvider = makeProvider()
+
+// Check connectivity without spending a refresh token. In particular, macOS
+// may run timers during maintenance wakes before the network is available.
+async function checkRefreshNetwork(signal: AbortSignal) {
+  const response = await boundedFetch(`${ISSUER}.well-known/openid-configuration`, { signal })
+  if (!response.ok) throw new Error('identity discovery unavailable')
+  const metadata = await response.json() as { issuer?: unknown, token_endpoint?: unknown } | null
+  if (metadata?.issuer !== ISSUER || metadata.token_endpoint !== as.token_endpoint) throw new Error('identity discovery mismatch')
+}
 
 interface AccessTokens { expiresAt: number, accessToken: string, refreshToken?: string }
 function accessTokens(tokens: oauth.TokenEndpointResponse, started: number): AccessTokens {
@@ -118,7 +129,13 @@ function accessTokens(tokens: oauth.TokenEndpointResponse, started: number): Acc
       !Number.isSafeInteger(started + tokens.expires_in * 1000)) throw new Error('invalid access token')
   const refreshToken = tokens.refresh_token
   if (refreshToken !== undefined && (!refreshToken || refreshToken.length > TOKEN_MAX)) throw new Error('invalid refresh token')
-  return { accessToken: tokens.access_token, expiresAt: started + tokens.expires_in * 1000, refreshToken }
+  let expiresAt = started + tokens.expires_in * 1000
+  try {
+    const { exp } = decodeJwt(tokens.access_token)
+    // A decoded claim can only shorten the usable window; cloud verifies the token.
+    if (typeof exp === 'number' && Number.isSafeInteger(exp * 1000)) expiresAt = Math.min(expiresAt, exp * 1000)
+  } catch { /* opaque access token */ }
+  return { accessToken: tokens.access_token, expiresAt, refreshToken }
 }
 
 function refreshAt(tokens: AccessTokens) {
@@ -152,6 +169,7 @@ interface Grant extends Binding {
   connection: string
   pending?: AccessTokens
   retryVerifyAt?: number
+  retryRefreshAt?: number
   inFlight?: Promise<void>
   blocked?: boolean
   desktopSignal?: AbortSignal
@@ -228,12 +246,19 @@ export function makeRenduAccess(listener: string, {
   desktop = false, browserIdentity = (_peer: RenduPeer): string | undefined => undefined,
   revalidateBrowser = (_headers: IncomingMessage['headers'], _identity: string, _signal: AbortSignal): boolean => false,
   reportRenewal = (_stage: string) => {},
+  preflight: checkNetwork = undefined as ((signal: AbortSignal) => Promise<void>) | undefined,
 } = {}) {
+  const preflight = checkNetwork ?? (refresh === defaultProvider.refresh ? checkRefreshNetwork : async (_signal: AbortSignal) => {})
   const attempts = new Map<string, Attempt>()
   const grants = new Map<string, Grant>()
   const nativeListener = desktop && /^http:\/\/127\.0\.0\.1:[1-9]\d*$/.test(listener)
   const shutdown = new AbortController()
   let callbacks = 0
+  let lastDesktopRenewal: { stage: string, at: number } | undefined
+  function note(grant: Grant, stage: string) {
+    if (grant.desktop) lastDesktopRenewal = { stage, at: now() }
+    reportRenewal(stage)
+  }
   const apiRequests = { local: 0, saas: 0 }
   const live = (grant: Grant) => !grant.desktopSignal?.aborted && grant.hardExpiresAt > now() && (grant.tokens.expiresAt > now() ||
     (!grant.blocked && Boolean(grant.tokens.refreshToken || grant.inFlight || (grant.pending && grant.pending.expiresAt > now()))))
@@ -266,21 +291,30 @@ export function makeRenduAccess(listener: string, {
     const valid = () => !shutdown.signal.aborted && !grant.desktopSignal?.aborted && grants.get(key) === grant && grant.hardExpiresAt > now()
     if (!valid()) return
     if (grant.inFlight) return grant.inFlight
-    if (grant.blocked || (grant.pending ? (grant.retryVerifyAt ?? 0) > now() : !grant.tokens.refreshToken || refreshAt(grant.tokens) > now())) return
+    if (grant.blocked || (grant.pending ? (grant.retryVerifyAt ?? 0) > now() : !grant.tokens.refreshToken || refreshAt(grant.tokens) > now() || (grant.retryRefreshAt ?? 0) > now())) return
     const job = Promise.resolve().then(async () => {
       if (!valid()) return
-      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(8000)])
       if (!grant.pending) {
+        try {
+          await preflight(AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]))
+        } catch {
+          if (valid()) {
+            grant.retryRefreshAt = now() + 15_000
+            note(grant, 'network-unavailable')
+          }
+          return
+        }
+        if (!valid()) return
         const token = grant.tokens.refreshToken!
         delete grant.tokens.refreshToken // Spend before I/O, even when the outcome is unknown.
         try {
-          const candidate = await refresh(token, grant.subject, grant.nonce, signal)
+          const candidate = await refresh(token, grant.subject, grant.nonce, AbortSignal.any([shutdown.signal, AbortSignal.timeout(20_000)]))
           if (!valid()) return
           grant.pending = candidate
         } catch (error) {
           if (valid()) {
             grant.blocked = true
-            reportRenewal(error instanceof oauth.ResponseBodyError ? 'refresh-rejected' : 'refresh-failed')
+            note(grant, error instanceof oauth.ResponseBodyError ? 'refresh-rejected' : 'refresh-failed')
           }
           return
         }
@@ -292,23 +326,24 @@ export function makeRenduAccess(listener: string, {
         return
       }
       try {
-        const subject = await verifyIdentity(candidate.accessToken, signal)
+        const subject = await verifyIdentity(candidate.accessToken, AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]))
         if (!valid()) return
         delete grant.pending
         if (subject !== grant.subject) {
-          reportRenewal('subject-mismatch')
+          note(grant, 'subject-mismatch')
           grants.delete(key)
           return
         }
         grant.tokens = candidate
-        reportRenewal('refresh-ok')
+        delete grant.retryRefreshAt
+        note(grant, candidate.refreshToken ? 'refresh-ok' : 'refresh-no-replacement')
       } catch (error) {
         if (!valid()) return
         if (error instanceof CloudError && error.status === 401) {
-          reportRenewal('identity-rejected')
+          note(grant, 'identity-rejected')
           grants.delete(key)
         } else {
-          reportRenewal('identity-unavailable')
+          note(grant, 'identity-unavailable')
           grant.retryVerifyAt = now() + 5000 // Retry verification only, never the token exchange.
         }
       }
@@ -416,6 +451,7 @@ export function makeRenduAccess(listener: string, {
         const grantKey = desktopKey ?? random()
         grants.set(grantKey, { origin: attempt.origin, dsh: attempt.dsh, desktop: attempt.desktop,
           hardExpiresAt, tokens, subject: result.subject, nonce: attempt.nonce, connection: random(), desktopSignal: attempt.desktopSignal })
+        if (desktopKey) lastDesktopRenewal = { stage: tokens.refreshToken ? 'signed-in-refreshable' : 'signed-in-no-refresh-token', at: now() }
         complete('ok', desktopKey ? [] : [setCookie(origin, 'session', grantKey, age), setCookie(origin, 'attempt', '', 0)])
       } catch { complete('failed') } finally {
         if (key && !attempt.desktop) attempts.delete(key)
@@ -441,6 +477,7 @@ export function makeRenduAccess(listener: string, {
     if (action === 'oidc/status' && req.method === 'GET') {
       const attempt = native ? [...attempts.values()].find(value => value.expiresAt > now() && same(value, binding)) : undefined
       return sendJson(res, 200, { authenticated: !!grant, saasAvailable, ...(grant ? { connection: grant.connection } : {}),
+        ...(native && { renewalVersion: 2, renewal: lastDesktopRenewal, refreshable: !!(grant?.tokens.refreshToken || grant?.pending || grant?.inFlight) }),
         ...(attempt?.result && { authResult: attempt.result }),
         ...(attempt && !attempt.result && { authPendingMs: attempt.expiresAt - now() }) })
     }
@@ -477,8 +514,10 @@ export function makeRenduAccess(listener: string, {
         if (renewal) await renewal
         if (peer.signal.aborted || res.destroyed || shutdown.signal.aborted) return
         if (session() !== matched) return sendJson(res, 401, { error: 'rendu-login' })
-        if (matched.tokens.expiresAt <= now()) return sendJson(res, matched.pending ? 503 : 401,
-          { error: matched.pending ? '云端暂时无法确认续期，请稍后重试。' : 'rendu-login' })
+        if (matched.tokens.expiresAt <= now()) {
+          const retryable = !!(matched.pending || matched.tokens.refreshToken)
+          return sendJson(res, retryable ? 503 : 401, { error: retryable ? '云端续期暂时不可用，将自动重试。' : 'rendu-login' })
+        }
         await next({ mode: 'saas', accessToken: matched.tokens.accessToken })
       } else await next({ mode: 'local' })
     }
@@ -487,6 +526,12 @@ export function makeRenduAccess(listener: string, {
   return {
     handle,
     maintain,
+    renewalStatus() {
+      const grant = [...grants.values()].find(value => value.desktop && live(value))
+      return { renewalVersion: 2, desktop: nativeListener, authenticated: !!grant,
+        refreshable: !!(grant?.tokens.refreshToken || grant?.pending || grant?.inFlight),
+        renewal: lastDesktopRenewal ?? null }
+    },
     dispose() { shutdown.abort(); clearInterval(expiryTimer); attempts.clear(); grants.clear() },
   }
 }

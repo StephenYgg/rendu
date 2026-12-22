@@ -28,7 +28,7 @@ export function apply(ctx: RenduContext): void {
   ctx.effect(() => {
     let disposed = false
     const profile = ctx.get('profileContext') as { name?: string } | undefined
-    const modernAuth = ctx.connection.authentication
+    const modernAuth = ctx.get('connection.authentication') as RenduContext['connection']['authentication']
     const legacyAdmission = ctx.connection.admit?.bind(ctx.connection)
     const desktop = !!modernAuth && process.versions.electron !== undefined && profile?.name === 'desktop' && !ctx.connection.allowsRemoteAuthorities
     const browserIdentity = (peer: RenduPeer) => {
@@ -78,7 +78,7 @@ export function apply(ctx: RenduContext): void {
           : handle(ctx, service, req, res, url, action))
       },
     })
-    const disposeTool = ctx.tools.register(toolDefinition(service))
+    const disposeTool = ctx.tools.register(toolDefinition(service, access.renewalStatus))
     const disposeEvents = ctx.on('session/event', (session, event) => noteSessionEvent(service, session, event))
     void backfillUnwatched(service, () => disposed)
     const disposePrompt = ctx.systemPrompt.section({
@@ -314,7 +314,7 @@ class RenduService {
   }
 }
 
-function toolDefinition(service: RenduService) {
+function toolDefinition(service: RenduService, renewalStatus: ReturnType<typeof makeRenduAccess>['renewalStatus']) {
   return {
     name: 'rendu',
     description: '读取或更新任督二脉愿景图。执行、拆分或判断节点前，先用 action=brief 看核心宗旨、上级链路、兄弟分支和已关联会话。进度由你判断，用 update_node 写入；到 100 会变成完成待确认，不要直接标完成。用 link_session 关联已有会话。不能删除主节点。',
@@ -325,8 +325,8 @@ function toolDefinition(service: RenduService) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'brief', 'create_project', 'create_node', 'update_node', 'set_status', 'delete_node', 'evaluate', 'link_session', 'unlink_session', 'add_output', 'list_outputs', 'set_refresh'],
-          description: 'list 列出项目；brief 读取一个节点的宗旨、链路、兄弟分支和关联会话；其余为写入。',
+          enum: ['list', 'brief', 'create_project', 'create_node', 'update_node', 'set_status', 'delete_node', 'evaluate', 'link_session', 'unlink_session', 'add_output', 'list_outputs', 'set_refresh', 'renewal_status'],
+          description: 'list 列出项目；brief 读取节点；renewal_status 只读检查桌面 SaaS 续期状态，不返回凭据。',
         },
         projectId: { type: 'string', description: '项目 id。evaluate 时必填。' },
         nodeId: { type: 'string', description: '节点 id。brief、update_node、set_status、delete_node、link_session、unlink_session 时必填。' },
@@ -363,9 +363,10 @@ function toolDefinition(service: RenduService) {
     },
     isConcurrencySafe(args: unknown) {
       const action = args && typeof args === 'object' ? (args as { action?: unknown }).action : ''
-      return action === 'list' || action === 'brief'
+      return action === 'list' || action === 'brief' || action === 'renewal_status'
     },
     async execute(args: unknown) {
+      if (args && typeof args === 'object' && (args as { action?: unknown }).action === 'renewal_status') return renewalStatus()
       return runTool(service, args && typeof args === 'object' ? args as Record<string, unknown> : {})
     },
   }

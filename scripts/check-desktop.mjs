@@ -48,7 +48,7 @@ try {
   assert.deepEqual((await local.json()).projects, [])
   const state = await rpc('oidc/status', 'saas')
   assert.equal(state.status, 200)
-  assert.deepEqual(await state.json(), { authenticated: false, saasAvailable: true })
+  assert.deepEqual(await state.json(), { authenticated: false, saasAvailable: true, renewalVersion: 2, refreshable: false })
   assert.equal((await rpc('state', 'saas')).status, 401)
 
   const start = await rpc('oidc/start', 'saas', { method: 'POST' })
