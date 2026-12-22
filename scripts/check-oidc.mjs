@@ -218,6 +218,16 @@ test('refresh uses the public client flow and validates refreshed ID tokens when
   await assert.rejects(refresh(), /invalid refreshed identity/)
 })
 
+test('rotation uses the actual JWT expiry if Rauthy clips the advertised lifetime', async () => {
+  const expiry = Math.floor(Date.now() / 1000) + 60
+  const payload = Buffer.from(JSON.stringify({ exp: expiry })).toString('base64url')
+  const provider = makeProvider(async () => Response.json({
+    access_token: `e30.${payload}.test`, token_type: 'Bearer', expires_in: 900, refresh_token: 'replacement',
+  }))
+  const tokens = await provider.refresh('old', 'fixture-user', 'nonce', new AbortController().signal)
+  assert.equal(tokens.expiresAt, expiry * 1000)
+})
+
 async function refreshFixture(t, options = {}) {
   let time = 1_800_000_000_000
   const access = makeAccess(local, {
@@ -306,12 +316,34 @@ test('uncertain refresh outcome never reuses the old credential', async t => {
   assert.equal(spends, 1)
 })
 
+test('offline wake does not spend a refresh token and recovers after network returns', async t => {
+  let online = false, probes = 0, spends = 0
+  const f = await refreshFixture(t, {
+    preflight: async () => { probes++; if (!online) throw new Error('offline') },
+    refresh: async token => {
+      assert.equal(token, 'old-refresh')
+      spends++
+      return { accessToken: 'recovered', refreshToken: 'next-refresh', expiresAt: f.now() + 60_000 }
+    },
+  })
+  f.advance(61_000)
+  assert.equal((await f.call()).status, 503)
+  assert.equal((await f.status()).authenticated, true)
+  assert.equal((await f.call()).status, 503)
+  assert.deepEqual([probes, spends], [1, 0])
+  online = true
+  f.advance(15_000)
+  assert.equal((await f.call()).next.accessToken, 'recovered')
+  assert.deepEqual([probes, spends], [2, 1])
+})
+
 test('logout wins over in-flight refresh; another subject cannot take over', async t => {
-  let finish
-  const f = await refreshFixture(t, { refresh: () => new Promise(resolve => { finish = resolve }) })
+  let finish, started
+  const refreshing = new Promise(resolve => { started = resolve })
+  const f = await refreshFixture(t, { refresh: () => new Promise(resolve => { finish = resolve; started() }) })
   f.advance(61_000)
   const request = f.call()
-  await Promise.resolve()
+  await refreshing
   assert.equal((await f.call('oidc/logout', 'POST')).status, 204)
   finish({ accessToken: 'new', expiresAt: f.now() + 60_000 })
   assert.equal((await request).status, 401)
@@ -417,6 +449,9 @@ test('Desktop hands off to the dynamic loopback callback and binds the grant to 
   time += 61_000
   await access.maintain()
   assert.equal(refreshes, 1, 'Host renews without a panel request')
+  assert.equal((await status()).renewal.stage, 'refresh-ok')
+  assert.equal((await status()).renewalVersion, 2)
+  assert.equal((await status()).refreshable, true)
   time += 13 * 60 * 60_000
   await access.maintain()
   assert.equal(refreshes, 2, 'Desktop has no artificial 12-hour sign-in limit')
